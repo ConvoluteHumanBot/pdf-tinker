@@ -53,8 +53,11 @@ mod object;
 mod objstm;
 mod page;
 mod parser;
+#[cfg(feature = "sign")]
+pub mod sign;
 #[cfg(feature = "text")]
 pub mod text;
+pub mod write;
 mod xref;
 
 pub use document::{Document, ParseOptions};

@@ -19,9 +19,12 @@ categories = ["parser-implementations", "text-processing"]
 unsafe_code = "forbid"
 
 [features]
-default = ["text"]
+default = ["text", "sign"]
 # Text extraction strategy (content-stream interpreter + font decoding + layout).
 text = []
+# Signing strategy (incremental signatures, signature reading). The
+# cryptographic backend (CMS/PAdES) will be a separate, optional feature.
+sign = []
 
 [dependencies]
 # The PDF core is intentionally dependency-free. External crates are reserved
@@ -36,7 +39,7 @@ miniz_oxide = "0.8"
 # building without it (e.g. `cargo test --no-default-features`).
 [[test]]
 name = "api"
-required-features = ["text"]
+required-features = ["text", "sign"]
 
 [[test]]
 name = "corpus"
@@ -48,7 +51,7 @@ required-features = ["text"]
 
 [[test]]
 name = "robustness"
-required-features = ["text"]
+required-features = ["text", "sign"]
 
 [[test]]
 name = "text_extraction"
@@ -58,6 +61,14 @@ required-features = ["text"]
 name = "text_search"
 required-features = ["text"]
 
+[[test]]
+name = "incremental"
+required-features = ["text"]
+
+[[test]]
+name = "signing"
+required-features = ["sign", "text"]
+
 [[example]]
 name = "extract"
 required-features = ["text"]
@@ -65,6 +76,10 @@ required-features = ["text"]
 [[example]]
 name = "inspect"
 required-features = ["text"]
+
+[[example]]
+name = "prepare_signature"
+required-features = ["sign"]
 
 [profile.release]
 lto = true

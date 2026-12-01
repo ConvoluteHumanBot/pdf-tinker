@@ -70,6 +70,65 @@ fn corpus_matches_expected_text() {
     assert!(failures.is_empty(), "corpus regressions:\n{}", failures.join("\n"));
 }
 
+/// Signing real documents: the signed file parses, keeps the original bytes,
+/// carries a signature covering the whole file, and extracts the same text.
+/// Repaired (damaged) documents are skipped: they cannot be updated.
+#[cfg(feature = "sign")]
+#[test]
+fn corpus_documents_can_be_signed() {
+    use pdfrs::sign::{Coverage, SignOptions, SignedData};
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("corpus");
+    let mut entries = pdfs_in(&dir);
+    entries.extend(pdfs_in(&dir.join("private")));
+    entries.sort();
+
+    let signer = |data: &SignedData<'_>| Ok(data.len().to_be_bytes().to_vec());
+    let mut failures = Vec::new();
+    for (doc_index, pdf_path) in entries.iter().enumerate() {
+        let data = std::fs::read(pdf_path).unwrap();
+        let Ok(doc) = pdfrs::Document::parse(&data) else {
+            continue;
+        };
+        if doc.is_repaired() {
+            continue;
+        }
+        let before = doc.extract_text().ok();
+        let existing = doc.signatures().map(|s| s.len()).unwrap_or(0);
+        let signed = match pdfrs::sign::sign(&doc, &SignOptions::default().with_reserved_size(64), &signer) {
+            Ok(s) => s,
+            Err(e) => {
+                failures.push(format!("document #{doc_index}: signing failed: {e}"));
+                continue;
+            }
+        };
+        let check = || -> Result<(), String> {
+            if !signed.starts_with(&data) {
+                return Err("original bytes changed".into());
+            }
+            let doc = pdfrs::Document::parse(&signed).map_err(|e| format!("does not parse: {e}"))?;
+            if doc.is_repaired() {
+                return Err("signed file needed repair".into());
+            }
+            let sigs = doc.signatures().map_err(|e| e.to_string())?;
+            if sigs.len() != existing + 1 {
+                return Err(format!("{} signatures, expected {}", sigs.len(), existing + 1));
+            }
+            if sigs.last().map(|s| s.coverage) != Some(Coverage::WholeDocument) {
+                return Err("new signature does not cover the whole file".into());
+            }
+            if doc.extract_text().ok() != before {
+                return Err("extracted text changed".into());
+            }
+            Ok(())
+        };
+        if let Err(e) = check() {
+            failures.push(format!("document #{doc_index}: {e}"));
+        }
+    }
+    assert!(failures.is_empty(), "signing failures:\n{}", failures.join("\n"));
+}
+
 /// Invariant over real documents: words of a page's extracted text can be
 /// found by search on that page, with a non-empty box. Failure messages
 /// report positions only, never document text (the corpus may be private).

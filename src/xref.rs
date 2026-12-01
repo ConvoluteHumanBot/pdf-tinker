@@ -32,6 +32,18 @@ pub(crate) enum XrefEntry {
 pub(crate) struct Xref<'a> {
     pub(crate) entries: HashMap<u32, XrefEntry>,
     pub(crate) trailer: Dict<'a>,
+    /// The newest cross-reference section, which an incremental update must
+    /// chain to with `/Prev`. `None` when the table was reconstructed.
+    pub(crate) newest: Option<NewestSection>,
+}
+
+/// Location and kind of the newest cross-reference section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NewestSection {
+    /// Byte offset given by `startxref`.
+    pub(crate) offset: usize,
+    /// `true` for a cross-reference stream, `false` for a classic table.
+    pub(crate) is_stream: bool,
 }
 
 /// Maximum number of `/Prev` hops followed (protects against loops).
@@ -45,12 +57,19 @@ pub(crate) fn load(data: &[u8], limit: usize) -> Result<Xref<'_>> {
     let mut trailer: Option<Dict<'_>> = None;
     let mut visited = HashSet::new();
     let mut next = Some(start);
+    let mut newest = None;
 
     while let Some(offset) = next.take() {
         if !visited.insert(offset) || visited.len() > MAX_SECTIONS {
             break;
         }
         let section = parse_section(data, offset, limit)?;
+        if newest.is_none() {
+            newest = Some(NewestSection {
+                offset: start,
+                is_stream: section.is_stream,
+            });
+        }
         for (num, entry) in section.entries {
             entries.entry(num).or_insert(entry);
         }
@@ -71,7 +90,11 @@ pub(crate) fn load(data: &[u8], limit: usize) -> Result<Xref<'_>> {
     if entries.is_empty() {
         return Err(Error::InvalidXref("empty cross-reference table"));
     }
-    Ok(Xref { entries, trailer })
+    Ok(Xref {
+        entries,
+        trailer,
+        newest,
+    })
 }
 
 fn find_startxref(data: &[u8]) -> Option<usize> {
@@ -88,6 +111,7 @@ fn find_startxref(data: &[u8]) -> Option<usize> {
 struct Section<'a> {
     entries: HashMap<u32, XrefEntry>,
     trailer: Dict<'a>,
+    is_stream: bool,
 }
 
 fn parse_section(data: &[u8], offset: usize, limit: usize) -> Result<Section<'_>> {
@@ -162,7 +186,11 @@ fn parse_table(data: &[u8], pos: usize, limit: usize) -> Result<Section<'_>> {
                         }
                     }
                 }
-                return Ok(Section { entries, trailer });
+                return Ok(Section {
+                    entries,
+                    trailer,
+                    is_stream: false,
+                });
             }
             _ => return Err(Error::InvalidXref("malformed xref table")),
         }
@@ -232,6 +260,7 @@ fn parse_xref_stream(data: &[u8], pos: usize, limit: usize) -> Result<Section<'_
     Ok(Section {
         entries,
         trailer: stream.dict,
+        is_stream: true,
     })
 }
 
@@ -320,7 +349,11 @@ pub(crate) fn reconstruct(data: &[u8], limit: usize) -> Result<Xref<'_>> {
             t
         }
     };
-    Ok(Xref { entries, trailer })
+    Ok(Xref {
+        entries,
+        trailer,
+        newest: None, // Reconstructed: there is no valid chain to append to.
+    })
 }
 
 /// Given the position of `obj`, walks backwards over `<num> <gen> ` and

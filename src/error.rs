@@ -58,6 +58,10 @@ pub enum Error {
     },
     /// A safety limit was exceeded (decompression size, nesting depth, ...).
     LimitExceeded(&'static str),
+    /// The requested operation cannot be performed with the given input
+    /// (e.g. a damaged document cannot be updated incrementally, or a
+    /// signature does not fit its reserved space).
+    InvalidInput(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -81,6 +85,7 @@ impl fmt::Display for Error {
                 write!(f, "page index {index} out of range (document has {count} pages)")
             }
             Error::LimitExceeded(what) => write!(f, "safety limit exceeded: {what}"),
+            Error::InvalidInput(what) => write!(f, "invalid input: {what}"),
         }
     }
 }

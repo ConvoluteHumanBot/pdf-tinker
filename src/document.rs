@@ -138,6 +138,30 @@ impl<'a> Document<'a> {
         &self.xref.trailer
     }
 
+    /// `true` if the cross-reference data was damaged and had to be rebuilt
+    /// by scanning the file. Such documents can be read but not updated
+    /// incrementally (there is no valid revision chain to append to).
+    pub fn is_repaired(&self) -> bool {
+        self.xref.newest.is_none()
+    }
+
+    /// The newest cross-reference section (`None` if repaired).
+    pub(crate) fn newest_section(&self) -> Option<crate::xref::NewestSection> {
+        self.xref.newest
+    }
+
+    /// The first object number not used by the document: the larger of the
+    /// trailer's `/Size` and the highest object number in use, plus one.
+    pub(crate) fn next_object_number(&self) -> u32 {
+        let size = self
+            .trailer()
+            .get_i64("Size")
+            .and_then(|s| u32::try_from(s).ok())
+            .unwrap_or(0);
+        let max_used = self.xref.entries.keys().max().map_or(0, |m| m.saturating_add(1));
+        size.max(max_used).max(1)
+    }
+
     /// The PDF version from the file header (e.g. `"1.7"`), if present.
     pub fn version(&self) -> Option<&'a str> {
         let head = &self.data[..self.data.len().min(1024)];

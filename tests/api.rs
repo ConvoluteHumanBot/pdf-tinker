@@ -134,6 +134,64 @@ fn search_api() {
 }
 
 #[test]
+fn writing_and_signing_api() {
+    use pdfrs::sign::{Coverage, PreparedSignature, SignOptions, SignatureInfo, SignedData, Signer, SubFilter};
+    use pdfrs::write::IncrementalUpdate;
+
+    let pdf = common::single_page("");
+    let doc = Document::parse(&pdf).unwrap();
+    assert!(!doc.is_repaired());
+
+    let mut update: IncrementalUpdate<'_, '_> = IncrementalUpdate::new(&doc).unwrap();
+    let id: ObjId = update.add(Object::Null);
+    update.set(id, Object::Integer(1));
+    let _ = update.allocate();
+    let _: &Document<'_> = update.document();
+
+    let options = SignOptions::default()
+        .with_field_name("F")
+        .with_page(0)
+        .with_rect(Rect::new(0.0, 0.0, 1.0, 1.0))
+        .with_sub_filter(SubFilter::AdbePkcs7Detached)
+        .with_reserved_size(8)
+        .with_signer_name("n")
+        .with_reason("r")
+        .with_location("l")
+        .with_contact_info("c")
+        .with_signing_time(std::time::UNIX_EPOCH);
+    let prepared: PreparedSignature = pdfrs::sign::prepare(&doc, &options).unwrap();
+    let data: SignedData<'_> = prepared.signed_data();
+    let (_ranges, _len, _empty, _vec) = (data.ranges(), data.len(), data.is_empty(), data.to_vec());
+    let _ = (
+        prepared.byte_range(),
+        prepared.capacity(),
+        prepared.field_name(),
+        prepared.bytes(),
+    );
+
+    struct Fixed;
+    impl Signer for Fixed {
+        fn sign(&self, _data: &SignedData<'_>) -> pdfrs::Result<Vec<u8>> {
+            Ok(vec![1])
+        }
+    }
+    let signed = pdfrs::sign::sign(&doc, &options, &Fixed).unwrap();
+    let doc = Document::parse(&signed).unwrap();
+    let sigs: Vec<SignatureInfo> = doc.signatures().unwrap();
+    let s = &sigs[0];
+    let _: (&String, bool, &Option<String>, &Vec<i64>, &Vec<u8>, Coverage) = (
+        &s.field_name,
+        s.signed,
+        &s.sub_filter,
+        &s.byte_range,
+        &s.contents,
+        s.coverage,
+    );
+    assert!(s.signed_ranges(&signed).is_some());
+    let _ = Error::InvalidInput("x");
+}
+
+#[test]
 fn errors_display_meaningfully() {
     let e = Error::PageOutOfRange { index: 3, count: 1 };
     assert_eq!(e.to_string(), "page index 3 out of range (document has 1 pages)");

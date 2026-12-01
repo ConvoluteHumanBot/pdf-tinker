@@ -57,9 +57,14 @@ src/
 │                     program.rs + sfnt.rs (TrueType/OpenType cmap+post) + cff.rs (charset, built-in
 │                     encoding) + type1.rs (cleartext built-in encoding): Unicode fallback for fonts
 │                     without ToUnicode (composite and simple); bytes.rs = bounds-checked readers
-└── text/             TextExtractor, TextOptions, TextSpan; layout.rs = glyphs -> spans -> lines (optionally
-                      tracking the glyph behind every character); search.rs = SearchOptions, TextMatch,
-                      TextGlyph, normalisation + matching
+├── text/             TextExtractor, TextOptions, TextSpan; layout.rs = glyphs -> spans -> lines (optionally
+│                     tracking the glyph behind every character); search.rs = SearchOptions, TextMatch,
+│                     TextGlyph, normalisation + matching
+├── write/            serialize.rs (Object -> bytes); IncrementalUpdate: append objects + xref section
+│                     (table or stream, matching the newest section) + trailer with /Prev
+└── sign/             (feature `sign`) prepare.rs: field/widget/Sig dict with /Contents placeholder and
+                      /ByteRange; Signer trait + sign(); read.rs: Document::signatures (field tree,
+                      coverage); date.rs: PDF dates without external crates
 ```
 
 Key flows:
@@ -133,7 +138,13 @@ Next (see the README roadmap):
 - [x] Text location/search API: `TextExtractor::page_glyphs`, `search_page`, `search`, `Document::search`. Search runs on exactly the text `page_text` returns (`layout::arrange_tracked`, the single layout path). Location tracking is off for plain extraction (no speed cost). Invariant checked on the corpus: sampled words of each page are found on that page (`corpus_search_finds_extracted_words`).
 - [x] **Text extraction and location/search marked stable** (see the section above)
 - [ ] Encryption (`crypto` feature): RC4, AES-128/256
-- [ ] Incremental signing strategy (AcroForm only, ByteRange hashing, CMS/PAdES)
+- [x] Signing groundwork: `write::IncrementalUpdate`, `sign::prepare` / `embed` / `sign`, `Signer` trait, `Document::signatures` with `Coverage`. Invariants:
+  - **Never modify the original bytes.** Updates only append.
+  - **The new xref section matches the kind of the newest one.**
+  - **Repaired documents are refused.**
+  - **Only these objects are touched:** the target page (or its `/Annots` array), the AcroForm (or its `/Fields` array) and the catalog (only when the AcroForm is created or direct).
+  - **Checked on the corpus** (`corpus_documents_can_be_signed`: signs every document and checks parse, original-bytes prefix, whole-file coverage and unchanged text) and against MuPDF and pypdf (all corpus documents open without repair or warnings).
+- [ ] Signing next steps (**the maintainer decides the order and scope**): CMS/PAdES backend (external crypto crates need approval), verification, visible appearances, DocMDP/certification, LTV/DSS, timestamps
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 

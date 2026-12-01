@@ -31,6 +31,14 @@ fn exercise(data: &[u8]) {
         let mut extractor = pdfrs::text::TextExtractor::new(&doc);
         let _ = extractor.search("o", &pdfrs::text::SearchOptions::default());
         let _ = extractor.page_glyphs(0);
+        let _ = doc.signatures();
+        let options = pdfrs::sign::SignOptions::default().with_reserved_size(16);
+        if let Ok(prepared) = pdfrs::sign::prepare(&doc, &options) {
+            let signed = prepared.embed(&[1, 2, 3]).expect("fits the reserved space");
+            // A successfully signed document must always be readable again.
+            let reread = Document::parse(&signed).expect("signed output parses");
+            let _ = reread.signatures();
+        }
         if let Ok(n) = doc.page_count() {
             for i in 0..n.min(4) {
                 if let Ok(page) = doc.page(i) {

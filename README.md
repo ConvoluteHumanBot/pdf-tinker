@@ -12,7 +12,7 @@ Most PDF libraries load the whole document into an object tree before doing anyt
 |---|---|---|
 | Text extraction *(stable)* | page tree, content streams, fonts, form XObjects | images, form fields, annotations, a full object tree |
 | Text location / search *(stable)* | same as text extraction, plus glyph geometry | anything else |
-| Signing in append mode *(planned)* | trailer, catalog, AcroForm, signature field | page contents, a full object tree |
+| Signing in append mode *(groundwork done)* | trailer, catalog, AcroForm, target page | page contents, a full object tree |
 | Editing *(planned)* | everything: a full, owned object model | n/a |
 
 Design principles:
@@ -49,12 +49,27 @@ for m in extractor.search("total amount", &SearchOptions::default().with_whole_w
 }
 ```
 
+Signing (groundwork: the cryptographic backend is plugged in through the `Signer` trait):
+
+```rust
+use pdfrs::sign::{self, SignOptions, SignedData};
+
+// Any backend producing e.g. a DER-encoded CMS SignedData over the signed bytes.
+let signer = |data: &SignedData<'_>| -> pdfrs::Result<Vec<u8>> { my_cms_backend(data.ranges()) };
+let signed = sign::sign(&doc, &SignOptions::default().with_reason("Approval"), &signer)?;
+
+for s in pdfrs::Document::parse(&signed)?.signatures()? {
+    println!("{}: {:?}, covers {:?}", s.field_name, s.sub_filter, s.coverage);
+}
+```
+
 From the command line:
 
 ```sh
 cargo run --release --example extract -- file.pdf              # plain text
 cargo run --release --example extract -- file.pdf --spans      # text with positions
 cargo run --release --example extract -- file.pdf --stream-order
+cargo run --release --example prepare_signature -- in.pdf out.pdf   # empty signature field, for inspection
 ```
 
 ## What works today
@@ -103,6 +118,22 @@ cargo run --release --example extract -- file.pdf --stream-order
 | Vertical writing (CJK) | ⚠️ treated as horizontal |
 | Predefined CJK CMaps (other than UCS2/UTF16) | ⚠️ code lengths approximated |
 
+### Writing and signing
+
+| Feature | Status |
+|---|---|
+| Incremental updates (`write::IncrementalUpdate`): original bytes untouched, new revision chained with `/Prev`, xref table or xref stream matching the file | ✅ |
+| Signature preparation: signature field + widget (invisible or with a rectangle), `/Sig` dictionary, `/Contents` placeholder, exact `/ByteRange`; `adbe.pkcs7.detached` or `ETSI.CAdES.detached` | ✅ |
+| Pluggable signing (`sign::Signer` trait, `sign::sign`, or `prepare` + `embed` in two steps for remote/HSM signing) | ✅ |
+| Reading signatures (`Document::signatures`): field tree, metadata, signature bytes, coverage (whole document / earlier revision / invalid byte range) | ✅ |
+| Producing the CMS/PAdES signature value (certificates, digests, timestamps) | ❌ needs a cryptographic backend: external crates, to be chosen |
+| Cryptographic verification of existing signatures | ❌ same backend |
+| Visible signature appearance (text/image) | ❌ an empty appearance stream is written |
+| Certification signatures (DocMDP), field locks, LTV (DSS/VRI), document timestamps | ❌ |
+| Signing encrypted or repaired documents | ❌ rejected explicitly |
+
+Signed output was checked against external readers: on the real-world corpus, MuPDF opens every prepared document without repair or warnings, and pypdf reads it in strict mode without warnings.
+
 ## Stability
 
 Text extraction (`pdfrs::text`: `TextExtractor`, `Document::extract_text`) and text location/search (`page_glyphs`, `search`, `search_page`, `Document::search`) are **stable**: their scope is complete for now and changes to them are deliberate.
@@ -143,7 +174,7 @@ The next milestones, roughly in order:
 2. ~~**TrueType / CFF / Type 1 character tables.**~~ Done: fonts without `ToUnicode` (composite and simple) fall back to the embedded font program.
 3. ~~**Text location / search API.**~~ Done: `page_glyphs`, `search` / `search_page` with per-line rectangles. Text extraction and search are now **stable**; their refinements are listed under [Known limits](#known-limits-of-the-stable-components).
 4. **Encryption.** Standard security handler (RC4, AES-128/256) behind a `crypto` feature with external crypto crates.
-5. **Incremental signing.** A strategy that reads only the AcroForm, appends the signature field and a new xref section, and hashes the `/ByteRange` straight from the input buffer (CMS/PAdES through external crates, PKCS#11 for HSMs).
+5. **Incremental signing.** *Groundwork done:* incremental writer, signature preparation with `/ByteRange` and placeholder, pluggable `Signer`, signature reading with coverage. *Next:* the cryptographic backend (CMS/PAdES through external crates, PKCS#11 for HSMs), visible appearances, certification and LTV.
 6. **Editing.** An owned, mutable object model and a writer (full rewrite and incremental save).
 7. **Performance work.** Memory-mapped input, benchmarks, SIMD in hot loops if profiling justifies it, parallel page extraction.
 8. **Rendering** (long term). Another `ContentSink` on top of the same interpreter.
@@ -172,8 +203,10 @@ src/
 ├── filters/              stream decoders (flate, lzw, ascii, predictor)
 ├── document.rs, page.rs  lazy object resolution, page tree, stream decoding
 ├── content/              content-stream parser + interpreter (ContentSink trait)
-├── font/                 encodings, glyph list, CMaps, standard-14 metrics
-└── text/                 text extraction strategy (span grouping + layout)
+├── font/                 encodings, glyph list, CMaps, standard-14 metrics, embedded font programs
+├── text/                 text extraction + location/search strategy
+├── write/                object serialization, incremental updates
+└── sign/                 signing strategy (prepare/embed, Signer trait), signature reading
 ```
 
 Layers depend only on the layers below them:

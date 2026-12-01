@@ -1,0 +1,317 @@
+//! Preparing a signature: field, widget, signature dictionary with a
+//! `/Contents` placeholder, and the exact `/ByteRange`.
+
+use super::date::pdf_date;
+use super::read;
+use super::{SignOptions, SignedData};
+use crate::document::Document;
+use crate::error::{Error, Result};
+use crate::geom::Rect;
+use crate::object::{Dict, Name, ObjId, Object, Stream};
+use crate::page::Page;
+use crate::write::{IncrementalUpdate, name, text_string, write_object};
+
+/// Width reserved for the three `/ByteRange` numbers after the leading 0:
+/// three 10-digit numbers and two spaces (files up to ~10 GB).
+const BYTE_RANGE_FIELD: usize = 32;
+/// Upper bound for [`SignOptions::reserved_size`] (16 MiB).
+const MAX_RESERVED: usize = 1 << 24;
+/// Widget annotation flags: Print (4) + Locked (128).
+const WIDGET_FLAGS: i64 = 4 | 128;
+/// AcroForm `/SigFlags`: SignaturesExist (1) + AppendOnly (2).
+const SIG_FLAGS: i64 = 1 | 2;
+
+/// A document with a new, still empty, signature: ready to be signed.
+///
+/// The bytes to sign are [`PreparedSignature::signed_data`]; the result is
+/// written with [`PreparedSignature::embed`].
+#[derive(Debug, Clone)]
+pub struct PreparedSignature {
+    bytes: Vec<u8>,
+    byte_range: [usize; 4],
+    capacity: usize,
+    field_name: String,
+}
+
+impl PreparedSignature {
+    /// Name of the new signature field.
+    pub fn field_name(&self) -> &str {
+        &self.field_name
+    }
+
+    /// The `/ByteRange`: `[0, gap start, gap end, length after the gap]`.
+    pub fn byte_range(&self) -> [usize; 4] {
+        self.byte_range
+    }
+
+    /// Maximum signature size in bytes.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// The whole prepared document, with a zero-filled placeholder.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The bytes covered by the signature (everything but the placeholder).
+    pub fn signed_data(&self) -> SignedData<'_> {
+        let [_, gap_start, gap_end, _] = self.byte_range;
+        SignedData::from_ranges(&self.bytes[..gap_start], &self.bytes[gap_end..])
+    }
+
+    /// Writes `signature` (e.g. DER-encoded CMS) into the placeholder and
+    /// returns the signed document. The remaining placeholder space stays
+    /// zero-filled, as usual.
+    pub fn embed(mut self, signature: &[u8]) -> Result<Vec<u8>> {
+        if signature.len() > self.capacity {
+            return Err(Error::InvalidInput("signature larger than the reserved space"));
+        }
+        let start = self.byte_range[1] + 1; // After '<'.
+        for (i, b) in signature.iter().enumerate() {
+            let hex = format!("{b:02X}");
+            self.bytes[start + 2 * i..start + 2 * i + 2].copy_from_slice(hex.as_bytes());
+        }
+        Ok(self.bytes)
+    }
+}
+
+/// Prepares a new signature on `doc` as an incremental update.
+///
+/// Reads only the trailer, the catalog, the AcroForm and the target page.
+/// Fails for repaired documents (no valid revision chain to append to) and
+/// for documents whose catalog or target page is not an indirect object.
+pub fn prepare<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<PreparedSignature> {
+    let capacity = options.reserved_size;
+    if capacity == 0 || capacity > MAX_RESERVED {
+        return Err(Error::InvalidInput(
+            "reserved signature size must be between 1 byte and 16 MiB",
+        ));
+    }
+    let mut update = IncrementalUpdate::new(doc)?;
+
+    let existing = read::field_names(doc)?;
+    let field_name = match &options.field_name {
+        Some(n) if n.is_empty() || n.contains('.') => {
+            return Err(Error::InvalidInput("field names must be non-empty and contain no '.'"));
+        }
+        Some(n) if existing.contains(n) => {
+            return Err(Error::InvalidInput("a field with this name already exists"));
+        }
+        Some(n) => n.clone(),
+        None => (1..)
+            .map(|i| format!("Signature{i}"))
+            .find(|n| !existing.contains(n))
+            .unwrap_or_default(),
+    };
+    let page = doc.page(options.page)?;
+    let page_id = page
+        .id()
+        .ok_or(Error::InvalidInput("the target page is not an indirect object"))?;
+    let root_id = doc
+        .trailer()
+        .get("Root")
+        .and_then(Object::as_reference)
+        .ok_or(Error::InvalidInput("the catalog is not an indirect object"))?;
+
+    let sig_id = update.allocate();
+    let rect = options.rect.unwrap_or_default();
+    let appearance = update.add(appearance(rect));
+    let field_id = update.add(Object::Dictionary(field_dict(
+        &field_name,
+        sig_id,
+        page_id,
+        rect,
+        appearance,
+    )));
+    add_to_page(doc, &mut update, &page, page_id, field_id);
+    add_to_acroform(doc, &mut update, root_id, field_id)?;
+
+    let (body, contents_at, byte_range_at) = signature_body(options);
+    update.set_raw(sig_id, body);
+    let written = update.write_with_offsets()?;
+    let mut bytes = written.bytes;
+    let base = *written
+        .body_offsets
+        .get(&sig_id.number)
+        .ok_or(Error::InvalidInput("signature dictionary was not written"))?;
+
+    let gap_start = base + contents_at;
+    let gap_end = gap_start + 2 + 2 * capacity;
+    let byte_range = [0, gap_start, gap_end, bytes.len() - gap_end];
+    let numbers = format!("{} {} {}", byte_range[1], byte_range[2], byte_range[3]);
+    if numbers.len() > BYTE_RANGE_FIELD {
+        return Err(Error::LimitExceeded("file too large for the byte range placeholder"));
+    }
+    let at = base + byte_range_at;
+    bytes[at..at + numbers.len()].copy_from_slice(numbers.as_bytes());
+
+    Ok(PreparedSignature {
+        bytes,
+        byte_range,
+        capacity,
+        field_name,
+    })
+}
+
+fn key(k: &str) -> Name<'static> {
+    Name::new(k.as_bytes().to_vec())
+}
+
+fn rect_array(r: Rect) -> Object<'static> {
+    Object::Array(vec![
+        Object::Real(r.x0),
+        Object::Real(r.y0),
+        Object::Real(r.x1),
+        Object::Real(r.y1),
+    ])
+}
+
+/// An empty appearance stream (required by PDF/A and some viewers, even for
+/// invisible signatures). Visible appearances are future work.
+fn appearance(rect: Rect) -> Object<'static> {
+    let mut dict = Dict::new();
+    dict.insert(key("Type"), name("XObject"));
+    dict.insert(key("Subtype"), name("Form"));
+    dict.insert(
+        key("BBox"),
+        rect_array(Rect::new(0.0, 0.0, rect.width(), rect.height())),
+    );
+    Object::Stream(Stream::new(dict, Vec::new()))
+}
+
+/// The merged signature field and widget annotation.
+fn field_dict(field_name: &str, sig: ObjId, page: ObjId, rect: Rect, appearance: ObjId) -> Dict<'static> {
+    let mut field = Dict::new();
+    field.insert(key("Type"), name("Annot"));
+    field.insert(key("Subtype"), name("Widget"));
+    field.insert(key("FT"), name("Sig"));
+    field.insert(key("T"), text_string(field_name));
+    field.insert(key("V"), Object::Reference(sig));
+    field.insert(key("Rect"), rect_array(rect));
+    field.insert(key("F"), Object::Integer(WIDGET_FLAGS));
+    field.insert(key("P"), Object::Reference(page));
+    let mut ap = Dict::new();
+    ap.insert(key("N"), Object::Reference(appearance));
+    field.insert(key("AP"), Object::Dictionary(ap));
+    field
+}
+
+/// Adds the widget to the page's `/Annots`, rewriting only what holds it:
+/// the annotation array object if indirect, otherwise the page dictionary.
+fn add_to_page<'a>(
+    doc: &Document<'a>,
+    update: &mut IncrementalUpdate<'_, 'a>,
+    page: &Page<'a>,
+    page_id: ObjId,
+    field: ObjId,
+) {
+    let annots = page.dict().get("Annots");
+    if let Some(Object::Reference(array_id)) = annots {
+        if let Ok(Object::Array(mut items)) = doc.deref(&Object::Reference(*array_id)) {
+            items.push(Object::Reference(field));
+            update.set(*array_id, Object::Array(items));
+            return;
+        }
+    }
+    let mut items = match annots {
+        Some(Object::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    items.push(Object::Reference(field));
+    let mut dict = page.dict().clone();
+    dict.insert(key("Annots"), Object::Array(items));
+    update.set(page_id, Object::Dictionary(dict));
+}
+
+/// Registers the field in the AcroForm (creating it if needed) and sets
+/// `/SigFlags`.
+fn add_to_acroform<'a>(
+    doc: &Document<'a>,
+    update: &mut IncrementalUpdate<'_, 'a>,
+    root_id: ObjId,
+    field: ObjId,
+) -> Result<()> {
+    let mut catalog = doc.catalog()?;
+    match catalog.get("AcroForm").cloned() {
+        Some(Object::Reference(form_id)) => {
+            if let Ok(mut form) = doc.resolve_dict(&Object::Reference(form_id)) {
+                register(doc, update, &mut form, field);
+                update.set(form_id, Object::Dictionary(form));
+                return Ok(());
+            }
+            // Dangling reference: replace it with a new AcroForm below.
+            new_acroform(update, &mut catalog, field);
+        }
+        Some(Object::Dictionary(mut form)) => {
+            register(doc, update, &mut form, field);
+            catalog.insert(key("AcroForm"), Object::Dictionary(form));
+        }
+        _ => new_acroform(update, &mut catalog, field),
+    }
+    update.set(root_id, Object::Dictionary(catalog));
+    Ok(())
+}
+
+fn new_acroform<'a>(update: &mut IncrementalUpdate<'_, 'a>, catalog: &mut Dict<'a>, field: ObjId) {
+    let mut form = Dict::new();
+    form.insert(key("Fields"), Object::Array(vec![Object::Reference(field)]));
+    form.insert(key("SigFlags"), Object::Integer(SIG_FLAGS));
+    let form_id = update.add(Object::Dictionary(form));
+    catalog.insert(key("AcroForm"), Object::Reference(form_id));
+}
+
+/// Appends the field to `/Fields` (rewriting the array object if indirect)
+/// and sets the signature flags.
+fn register<'a>(doc: &Document<'a>, update: &mut IncrementalUpdate<'_, 'a>, form: &mut Dict<'a>, field: ObjId) {
+    let fields = form.get("Fields").cloned();
+    match fields {
+        Some(Object::Reference(array_id)) => match doc.deref(&Object::Reference(array_id)) {
+            Ok(Object::Array(mut items)) => {
+                items.push(Object::Reference(field));
+                update.set(array_id, Object::Array(items));
+            }
+            _ => form.insert(key("Fields"), Object::Array(vec![Object::Reference(field)])),
+        },
+        Some(Object::Array(mut items)) => {
+            items.push(Object::Reference(field));
+            form.insert(key("Fields"), Object::Array(items));
+        }
+        _ => form.insert(key("Fields"), Object::Array(vec![Object::Reference(field)])),
+    }
+    let flags = form.get_i64("SigFlags").unwrap_or(0) | SIG_FLAGS;
+    form.insert(key("SigFlags"), Object::Integer(flags));
+}
+
+/// Serializes the signature dictionary with fixed-size placeholders.
+/// Returns the body and the offsets (within it) of the `/Contents` `<` and
+/// of the byte range field.
+fn signature_body(options: &SignOptions) -> (Vec<u8>, usize, usize) {
+    let mut b = Vec::with_capacity(2 * options.reserved_size + 512);
+    b.extend_from_slice(b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter ");
+    write_object(&mut b, &name(options.sub_filter.name()));
+    b.extend_from_slice(b" /ByteRange [0 ");
+    let byte_range_at = b.len();
+    b.extend(std::iter::repeat_n(b' ', BYTE_RANGE_FIELD));
+    b.extend_from_slice(b"] /Contents ");
+    let contents_at = b.len();
+    b.push(b'<');
+    b.extend(std::iter::repeat_n(b'0', 2 * options.reserved_size));
+    b.push(b'>');
+    let time = options.signing_time.unwrap_or_else(std::time::SystemTime::now);
+    let entries = [
+        ("M", Some(pdf_date(time))),
+        ("Name", options.signer_name.clone()),
+        ("Reason", options.reason.clone()),
+        ("Location", options.location.clone()),
+        ("ContactInfo", options.contact_info.clone()),
+    ];
+    for (k, v) in entries {
+        if let Some(v) = v {
+            b.extend_from_slice(format!(" /{k} ").as_bytes());
+            write_object(&mut b, &text_string(&v));
+        }
+    }
+    b.extend_from_slice(b" >>");
+    (b, contents_at, byte_range_at)
+}
