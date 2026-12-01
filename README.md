@@ -204,7 +204,7 @@ The next milestones, roughly in order:
 
 ## Performance
 
-Performance is tracked in a separate benchmark repository (`pdf-tinker-bench`). It compares pdfrs with other libraries on the same documents, measuring speed and peak memory:
+Performance is tracked in a separate benchmark repository, [pdf-bench](https://github.com/ConvoluteHumanBot/pdf-bench), which holds the harnesses, protocol and full results. It compares pdfrs with other libraries on the same documents, measuring speed and peak memory:
 - **text extraction** against OpenPDF (Java), MuPDF (C, through PyMuPDF) and pypdf (Python), with a character coverage check;
 - **signing** against OpenPDF and pyHanko (Python).
 

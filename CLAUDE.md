@@ -26,7 +26,13 @@ cargo run --release --example extract -- file.pdf [--spans] [--stream-order]
 cargo run --release --example inspect -- file.pdf    # structure only, prints no document text
 ```
 
-Benchmark: it lives in the separate repository `../pdf-tinker-bench` (run `./setup.sh` once, then `./run.sh`, under Linux/WSL). It compares pdfrs with OpenPDF (built from `../openPDF`), MuPDF (PyMuPDF) and pypdf. **Never copy code or techniques from those libraries.** They are only called through their public APIs, for measurement. Re-run the benchmark after performance-relevant changes, and compare against previous `results/*.json` from the same machine. Only the summary table belongs in this repository (README "Performance" section).
+Benchmark: it lives in the separate repository [pdf-bench](https://github.com/ConvoluteHumanBot/pdf-bench), checked out locally at `../pdf-tinker-bench` (any folder name works). Run `./setup.sh` once, then `./run.sh [--operation extract|sign]`, under Linux/WSL.
+- **Compared libraries:**
+  - extraction: OpenPDF (built from `../openPDF`), MuPDF (PyMuPDF) and pypdf;
+  - signing: OpenPDF and pyHanko.
+- **Never copy code or techniques from those libraries.** They are only called through their public APIs, for measurement.
+- **When to run:** after performance-relevant changes. Compare against previous `results/*-<operation>.json` from the same machine.
+- **What lives here:** only the summary tables (README "Performance" section).
 
 **Windows caveat:** on the main development machine, Smart App Control blocks locally built executables (`os error 4551`): test binaries, and the build scripts and proc macros pulled in by the `pades` dependencies. Without `pades`, build, clippy and doc work on Windows. **Tests, and everything with `pades`/`pkcs11`, run in WSL**:
 
