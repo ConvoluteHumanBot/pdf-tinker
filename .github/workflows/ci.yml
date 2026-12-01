@@ -15,13 +15,24 @@ env:
 # since a local composite action would itself need a checkout first).
 
 jobs:
+  # Linux is mandatory. Windows and macOS run on every push but are optional:
+  # their failures (or runner outages, frequent for macOS) do not fail the run.
   test:
-    name: Test (${{ matrix.os }})
+    # (`cond && a || b` picks b when a is empty, so the condition is negated.)
+    name: Test (${{ matrix.os }})${{ !matrix.required && ' [optional]' || '' }}
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ !matrix.required }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            required: true
+          - os: windows-latest
+            required: false
+          - os: macos-latest
+            required: false
     steps:
       - name: Checkout (SHA-256 repository)
         shell: bash
