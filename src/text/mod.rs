@@ -2,7 +2,13 @@
 //!
 //! Only what text extraction needs is touched: the page tree, the content
 //! streams, the fonts they use (encodings, `ToUnicode` maps and widths) and
-//! form XObjects. Images, annotations and everything else are never parsed.
+//! the form XObjects drawn by the content. Images and everything else are
+//! never parsed.
+//!
+//! **Scope: page content only.** Form fields (AcroForm widgets, including
+//! their values and appearance streams) and all other annotations are
+//! deliberately *never* inspected. This is a design decision, not a missing
+//! feature, and it applies to future text location/search as well.
 //!
 //! Glyphs reported by the content interpreter are grouped into
 //! [`TextSpan`]s (runs of glyphs on one baseline without visual gaps), then

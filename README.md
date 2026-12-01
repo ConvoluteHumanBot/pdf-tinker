@@ -10,7 +10,7 @@ Most PDF libraries load the whole document into an object tree before doing anyt
 
 | Operation | What it reads | What it never builds |
 |---|---|---|
-| Text extraction *(available)* | page tree, content streams, fonts, form XObjects | images, annotations, a full object tree |
+| Text extraction *(available)* | page tree, content streams, fonts, form XObjects | images, form fields, annotations, a full object tree |
 | Signing in append mode *(planned)* | trailer, catalog, AcroForm, signature field | page contents, a full object tree |
 | Text location / search *(planned)* | same as text extraction, plus glyph geometry | anything else |
 | Editing *(planned)* | everything: a full, owned object model | n/a |
@@ -88,6 +88,7 @@ cargo run --release --example extract -- file.pdf --stream-order
 | Form XObjects (nested, recursion-safe), inline images skipped correctly | ✅ |
 | Invisible text (OCR layers): included or excluded by option | ✅ |
 | Positioned spans with bounding boxes | ✅ |
+| Form fields (AcroForm) and annotations | 🚫 out of scope by design: extraction reads only the page content |
 | CID fonts with Identity encoding and **no** `ToUnicode` | ❌ needs the embedded font's character table |
 | Vertical writing (CJK) | ⚠️ treated as horizontal |
 | Predefined CJK CMaps (other than UCS2/UTF16) | ⚠️ code lengths approximated |

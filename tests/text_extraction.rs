@@ -350,6 +350,52 @@ fn inline_images_do_not_disturb_text() {
     assert_eq!(extract(&pdf), "Before\nAfter");
 }
 
+/// Design rule: text extraction reads only the page content (and the form
+/// XObjects it draws). Form fields (AcroForm widgets) and other annotations
+/// are never inspected, even when they have appearance streams with text.
+#[test]
+fn form_fields_and_annotations_are_never_extracted() {
+    let mut b = PdfBuilder::new();
+    let catalog = b.reserve();
+    let tree = b.reserve();
+    let font = b.add(HELVETICA);
+    let resources = format!("<< /Font << /F1 {font} 0 R >> >>");
+    let field_ap = b.add_stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources {resources}"),
+        b"/Tx BMC BT /F1 10 Tf 2 5 Td (FIELD VALUE) Tj ET EMC",
+    );
+    let note_ap = b.add_stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources {resources}"),
+        b"BT /F1 10 Tf 2 5 Td (FREETEXT NOTE) Tj ET",
+    );
+    let field = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (FIELD VALUE) /Rect [72 600 272 620] /AP << /N {field_ap} 0 R >> >>"
+    ));
+    let note = b.add(&format!(
+        "<< /Type /Annot /Subtype /FreeText /Contents (FREETEXT NOTE) /Rect [72 500 272 520] /AP << /N {note_ap} 0 R >> >>"
+    ));
+    let content = b.add_stream("", b"BT /F1 12 Tf 72 720 Td (Page text only) Tj ET");
+    let page = b.add(&format!(
+        "<< /Type /Page /Parent {tree} 0 R /Resources {resources} /Contents {content} 0 R /Annots [{field} 0 R {note} 0 R] >>"
+    ));
+    b.set(
+        catalog,
+        &format!("<< /Type /Catalog /Pages {tree} 0 R /AcroForm << /Fields [{field} 0 R] /NeedAppearances false >> >>"),
+    );
+    b.set(tree, &format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
+    b.root(catalog);
+
+    let pdf = b.build();
+    assert_eq!(extract(&pdf), "Page text only");
+    let doc = Document::parse(&pdf).unwrap();
+    let spans = TextExtractor::new(&doc).page_spans(0).unwrap();
+    assert!(
+        spans
+            .iter()
+            .all(|s| !s.text.contains("FIELD") && !s.text.contains("NOTE"))
+    );
+}
+
 #[test]
 fn multiple_pages_are_separated_by_form_feed() {
     let pdf = text_document(&[

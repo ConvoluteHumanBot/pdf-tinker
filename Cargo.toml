@@ -58,6 +58,10 @@ required-features = ["text"]
 name = "extract"
 required-features = ["text"]
 
+[[example]]
+name = "inspect"
+required-features = ["text"]
+
 [profile.release]
 lto = true
 codegen-units = 1

@@ -61,6 +61,10 @@ Key flows:
 - Text: `TextExtractor::page_text` → `Document::page_content` (decoded, concatenated) → `Interpreter::run` with a `SpanCollector` sink → `layout::arrange`.
 - Feature `text` (default) gates `font/`, `content::Interpreter` and `text/`. The lexer, parser, document and filters are always built.
 
+## Text extraction scope (design decision)
+
+Text extraction, and the future text location/search, reads **only the pages' own content**: the page content streams and the form XObjects they draw (`Do`). It **never** inspects AcroForm fields (values, widgets, appearance streams) or any other annotation (FreeText, stamps, links, popups...), even when they carry visible text. Don't propose reading annotation appearance streams as an improvement. `tests/text_extraction.rs::form_fields_and_annotations_are_never_extracted` locks this in. Form-field handling belongs to separate strategies (e.g. signing, which reads the AcroForm on purpose).
+
 ## Unsafe code policy (strict)
 
 **Never write `unsafe` code unless the maintainer explicitly asks for it in the conversation.** This covers `unsafe` blocks, functions, traits and impls, and unsafe attributes such as `#[unsafe(no_mangle)]`, `#[unsafe(export_name)]` and `#[unsafe(link_section)]` (a future C ABI will hit these). If something seems to need `unsafe` (performance, FFI, mmap), stop and propose the trade-off. Do not work around the policy.
