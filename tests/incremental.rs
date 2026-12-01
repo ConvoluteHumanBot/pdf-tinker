@@ -48,6 +48,28 @@ fn replaced_object_shadows_the_old_revision() {
 }
 
 #[test]
+fn update_can_be_written_as_appended_bytes() {
+    for compressed in [false, true] {
+        let builder = text_document(&["BT /F1 12 Tf 72 720 Td (Old) Tj ET"]);
+        let base = if compressed {
+            builder.build_compressed()
+        } else {
+            builder.build()
+        };
+        let doc = Document::parse(&base).unwrap();
+        let mut update = IncrementalUpdate::new(&doc).unwrap();
+        update.set(content_id(&doc), content_stream("New"));
+        let whole = update.write().unwrap();
+        let appended = update.write_appended().unwrap();
+        // Offsets in the appended revision are absolute: appending it to
+        // the original file gives the same document.
+        assert_eq!([&base[..], &appended].concat(), whole);
+        assert_eq!(page_text(&whole), "New");
+        assert!(!Document::parse(&whole).unwrap().is_repaired());
+    }
+}
+
+#[test]
 fn section_kind_matches_the_original() {
     let builder = text_document(&["BT /F1 12 Tf 72 720 Td (x) Tj ET"]);
     for (base, expect_stream) in [(builder.build(), false), (builder.build_compressed(), true)] {

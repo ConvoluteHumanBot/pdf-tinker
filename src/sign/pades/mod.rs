@@ -11,6 +11,18 @@
 //! | B-LT | then [`add_validation_data`] (certificates, OCSP responses, CRLs) |
 //! | B-LTA | then [`timestamp_document`] |
 //!
+//! # Choosing a key
+//!
+//! The signature algorithm follows the signer's key and certificate. When
+//! you control the key (an internal CA, server-side batch signing), prefer
+//! **ECDSA P-256**: its private-key operation is about 9× faster than
+//! RSA-2048's (~0.09 ms vs ~0.8 ms), which dominates signing time on
+//! small and medium documents, and the software RSA implementation is not
+//! hardened against timing side channels (see [`PrivateKey`]). RSA stays
+//! fully supported for the many certificates issued with RSA keys. With
+//! hardware tokens ([`RawSigner`] over PKCS#11) the token's own latency
+//! dominates whatever the algorithm.
+//!
 //! ```no_run
 //! use pdfrs::sign::{SignOptions, pades};
 //! # let pdf = std::fs::read("in.pdf")?;
@@ -46,14 +58,22 @@ pub use verify::{TimestampReport, VerificationReport, verify};
 
 use crate::document::Document;
 use crate::error::Result;
-use crate::sign::{SignOptions, SignatureInfo};
+use crate::sign::{Output, SignOptions, SignatureInfo};
 
 /// Signs `doc` with `signer`, setting the `/SubFilter` from the signer's
 /// format. Unless [`SignOptions::reserved_size`] is set, exactly
 /// [`CmsSigner::estimated_size`] bytes are reserved for the signature.
 pub fn sign(doc: &Document<'_>, options: &SignOptions, signer: &CmsSigner) -> Result<Vec<u8>> {
     let reserved = options.reserved_size.unwrap_or_else(|| signer.estimated_size());
-    crate::sign::sign_with(doc, options, signer.sub_filter(), reserved, signer)
+    crate::sign::sign_with(doc, options, signer.sub_filter(), reserved, signer, Output::Document)
+}
+
+/// Like [`sign`], but returns only the new revision: the bytes to append to
+/// the original document (see [`crate::sign::sign_appended`]). The original
+/// bytes are not copied.
+pub fn sign_appended(doc: &Document<'_>, options: &SignOptions, signer: &CmsSigner) -> Result<Vec<u8>> {
+    let reserved = options.reserved_size.unwrap_or_else(|| signer.estimated_size());
+    crate::sign::sign_with(doc, options, signer.sub_filter(), reserved, signer, Output::Appended)
 }
 
 impl Document<'_> {

@@ -68,9 +68,11 @@ src/
 │                     tracking the glyph behind every character); search.rs = SearchOptions, TextMatch,
 │                     TextGlyph, normalisation + matching
 ├── write/            serialize.rs (Object -> bytes); IncrementalUpdate: append objects + xref section
-│                     (table or stream, matching the newest section) + trailer with /Prev
+│                     (table or stream, matching the newest section) + trailer with /Prev; the revision
+│                     is written on its own (write_appended), never with a copy of the original
 └── sign/             (feature `sign`) prepare.rs: field/widget/Sig dict with /Contents placeholder and
-                      /ByteRange, certification (DocMDP), DocTimeStamp; appearance.rs: visible appearance
+                      /ByteRange, certification (DocMDP), DocTimeStamp; PreparedSignature borrows the
+                      original bytes and owns only the new revision; appearance.rs: visible appearance
                       (text + JPEG); Signer trait + sign(); read.rs: Document::signatures (field tree,
                       coverage); date.rs: PDF dates without external crates
     └── pades/        (feature `pades`) keys.rs: DigestAlgorithm, RawSigner, PrivateKey (PKCS#8),
@@ -165,9 +167,11 @@ Next (see the README roadmap):
     - pyHanko (in `~/pdfrs-bench/venv`) validates all levels as intact, valid and trusted.
     - On the corpus, pdfrs verification agrees with pyHanko on all real third-party signatures.
     - Re-run the pyHanko check with `PDFRS_PADES_OUT=<dir> cargo test --features pades --test pades write_samples`, then validate `<dir>/*.pdf` with `root.pem` as the trust root.
-- [ ] Signing efficiency (maintainer's request). Baseline measured (stage profile: `profile_sign` in pdf-bench). Time is ~90% cryptography: RSA-2048 key op ~0.8 ms, SHA-256 ~0.25 ms/MB (already at SHA-NI speed); parse + prepare + embed 30–90 µs.
+- [x] Signing efficiency (maintainer's request). Baseline measured (stage profile: `profile_sign` in pdf-bench). Time is ~90% cryptography: RSA-2048 key op ~0.8 ms, SHA-256 ~0.25 ms/MB (already at SHA-NI speed); parse + prepare + embed 30–90 µs.
   - [x] Exact signature space: `SignOptions::reserved_size` is `Option` (None = automatic). `Signer::estimated_size` sizes it in `sign`; `CmsSigner::estimated_size` builds the CMS once with a dummy signature of `RawSigner::max_signature_len` bytes, + 32 bytes slack (+ 12 KB with a timestamp). Added bytes per signature: ~33 KB → 3.7 KB.
-  - [ ] Avoid the full-file copy in `prepare` (keep only the appended revision, hash the original in place, `write_to`): halves peak memory on large files.
+  - [x] No copy of the original while signing: `IncrementalUpdate::write_appended` writes only the new revision (absolute offsets); `PreparedSignature<'a>` borrows the original and owns the revision; `SignedData::parts()` (original + the revision's two pieces around the placeholder) replaced `ranges()`. `embed` assembles the whole file once; `embed_appended` / `sign_appended` / `pades::sign_appended` return only the revision. 52 MB PDF: appended output 55 MB peak / 14 ms vs 106 MB / 33 ms for the whole document.
+  - [x] RSA signs the hash with the borrowed key (`RsaPrivateKey::sign` + `Pkcs1v15Sign`) instead of cloning the key per signature: no measurable gain (the clone was ~µs), simpler code; output byte-identical (test against the `rsa` reference signer).
+  - [x] ECDSA P-256 recommended (docs, README) when users control the key: key op ~0.09 ms vs ~0.8 ms for RSA-2048. The algorithm is the user's certificate's, never chosen by pdfrs. pdf-bench runs both (`--key p256`). OpenPDF's ECDSA output labels the algorithm with id-ecPublicKey (pyHanko rejects it; the value is correct).
 - [ ] Later: certificate trust validation (chains, OCSP/CRL checking), FieldMDP, RSASSA-PSS, PKCS#12.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets

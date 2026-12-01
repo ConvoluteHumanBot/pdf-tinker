@@ -325,7 +325,7 @@ impl RawSigner for SizeProbe {
 
 impl Signer for CmsSigner {
     fn sign(&self, data: &PdfSignedData<'_>) -> Result<Vec<u8>> {
-        let digest = self.digest.digest(&data.ranges());
+        let digest = self.digest.digest(data.parts());
         let extra = self.signed_attributes()?;
         self.build(self.key.as_ref(), &digest, extra, self.timestamp.as_deref())
     }

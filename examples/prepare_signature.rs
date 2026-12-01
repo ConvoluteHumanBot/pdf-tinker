@@ -6,6 +6,7 @@
 //! cargo run --release --example prepare_signature -- in.pdf out.pdf [page] [x0 y0 x1 y1]
 //! ```
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use pdfrs::sign::{self, SignOptions};
@@ -35,7 +36,11 @@ fn main() -> ExitCode {
             prepared.byte_range(),
             prepared.capacity()
         );
-        std::fs::write(output, prepared.bytes()).map_err(|e| e.to_string())
+        // The original bytes followed by the new revision, without joining them in memory.
+        let mut file = std::fs::File::create(output).map_err(|e| e.to_string())?;
+        file.write_all(prepared.original())
+            .and_then(|()| file.write_all(prepared.appended()))
+            .map_err(|e| e.to_string())
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,

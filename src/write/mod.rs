@@ -45,11 +45,13 @@ pub struct IncrementalUpdate<'d, 'a> {
     next: u32,
 }
 
-/// Result of [`IncrementalUpdate::write_with_offsets`].
+/// Result of [`IncrementalUpdate::write_appended_with_offsets`].
 #[cfg_attr(not(feature = "sign"), allow(dead_code))]
 pub(crate) struct Written {
-    pub(crate) bytes: Vec<u8>,
-    /// Byte offset of each written object's body (just after `n g obj\n`).
+    /// The bytes to append to the original document: the new revision.
+    pub(crate) appended: Vec<u8>,
+    /// Offset of each written object's body (just after `n g obj\n`) in the
+    /// updated document (original bytes included).
     pub(crate) body_offsets: HashMap<u32, usize>,
 }
 
@@ -106,27 +108,39 @@ impl<'d, 'a> IncrementalUpdate<'d, 'a> {
     /// Writes the updated document: the original bytes followed by the new
     /// revision.
     pub fn write(&self) -> Result<Vec<u8>> {
-        Ok(self.write_with_offsets()?.bytes)
+        let appended = self.write_appended()?;
+        let original = self.doc.data();
+        let mut out = Vec::with_capacity(original.len() + appended.len());
+        out.extend_from_slice(original);
+        out.extend_from_slice(&appended);
+        Ok(out)
     }
 
-    pub(crate) fn write_with_offsets(&self) -> Result<Written> {
+    /// Writes only the new revision: the bytes to append to the original
+    /// document (e.g. to a file opened in append mode). The original bytes
+    /// are not copied.
+    pub fn write_appended(&self) -> Result<Vec<u8>> {
+        Ok(self.write_appended_with_offsets()?.appended)
+    }
+
+    pub(crate) fn write_appended_with_offsets(&self) -> Result<Written> {
         let newest = self
             .doc
             .newest_section()
             .ok_or(Error::InvalidInput("document has no cross-reference chain"))?;
         let original = self.doc.data();
-        let mut out = Vec::with_capacity(original.len() + 4096);
-        out.extend_from_slice(original);
-        if !matches!(out.last(), Some(b'\n' | b'\r')) {
+        let base = original.len();
+        let mut out = Vec::with_capacity(4096);
+        if !matches!(original.last(), Some(b'\n' | b'\r')) {
             out.push(b'\n');
         }
 
         let mut offsets: BTreeMap<u32, (usize, u16)> = BTreeMap::new();
         let mut body_offsets = HashMap::new();
         for (&number, (generation, body)) in &self.objects {
-            offsets.insert(number, (out.len(), *generation));
+            offsets.insert(number, (base + out.len(), *generation));
             out.extend_from_slice(format!("{number} {generation} obj\n").as_bytes());
-            body_offsets.insert(number, out.len());
+            body_offsets.insert(number, base + out.len());
             match body {
                 Body::Reserved => {
                     return Err(Error::InvalidInput("an allocated object number was never set"));
@@ -145,7 +159,7 @@ impl<'d, 'a> IncrementalUpdate<'d, 'a> {
         }
         trailer.insert(Name::new(&b"Prev"[..]), Object::Integer(newest.offset as i64));
 
-        let xref_offset = out.len();
+        let xref_offset = base + out.len();
         if newest.is_stream {
             let xref_number = self.next;
             offsets.insert(xref_number, (xref_offset, 0));
@@ -156,7 +170,7 @@ impl<'d, 'a> IncrementalUpdate<'d, 'a> {
         }
         out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
         Ok(Written {
-            bytes: out,
+            appended: out,
             body_offsets,
         })
     }

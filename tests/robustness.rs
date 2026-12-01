@@ -34,6 +34,7 @@ fn exercise(data: &[u8]) {
         let _ = doc.signatures();
         let options = pdfrs::sign::SignOptions::default().with_reserved_size(16);
         if let Ok(prepared) = pdfrs::sign::prepare(&doc, &options) {
+            assert_eq!(prepared.signed_data().len() + 2 + 2 * 16, prepared.to_vec().len());
             let signed = prepared.embed(&[1, 2, 3]).expect("fits the reserved space");
             // A successfully signed document must always be readable again.
             let reread = Document::parse(&signed).expect("signed output parses");

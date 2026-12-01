@@ -235,7 +235,7 @@ pub fn timestamp_document(
 ) -> Result<Vec<u8>> {
     let reserved = options.reserved_size.unwrap_or(super::cms::TIMESTAMP_RESERVE);
     let prepared = prepare_with(doc, options, SubFilter::EtsiRfc3161, reserved)?;
-    let hashed = digest.digest(&prepared.signed_data().ranges());
+    let hashed = digest.digest(prepared.signed_data().parts());
     let token = fetch_token(client, digest, &hashed)?;
     prepared.embed(&token)
 }

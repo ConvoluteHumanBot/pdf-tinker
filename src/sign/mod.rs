@@ -15,6 +15,10 @@
 //!    `SignedData`).
 //! 3. [`PreparedSignature::embed`] writes the signature into the placeholder.
 //!
+//! The original bytes are borrowed, never copied, until the signed document
+//! is assembled: [`PreparedSignature::embed_appended`] and [`sign_appended`]
+//! return only the new revision, to append to the original file.
+//!
 //! [`sign`] runs the three steps. Creating the CMS structure itself needs
 //! cryptography and will come with a dedicated backend (external crates, by
 //! design). [`Document::signatures`](crate::Document::signatures) lists
@@ -38,10 +42,16 @@ use crate::error::Result;
 use crate::geom::Rect;
 
 /// The bytes covered by a signature: the whole file except the `/Contents`
-/// placeholder, as two contiguous ranges (the `/ByteRange`).
+/// placeholder (the `/ByteRange`).
+///
+/// They are handed over as a few slices ([`SignedData::parts`]) rather than
+/// one buffer, so that nothing is copied: for a prepared signature, the
+/// original document and the pieces of the new revision around the
+/// placeholder.
 #[derive(Debug, Clone, Copy)]
 pub struct SignedData<'p> {
-    ranges: [&'p [u8]; 2],
+    parts: [&'p [u8]; 3],
+    count: usize,
 }
 
 impl<'p> SignedData<'p> {
@@ -49,19 +59,28 @@ impl<'p> SignedData<'p> {
     /// ([`SignatureInfo::signed_ranges`]), for digesting or verification.
     pub fn from_ranges(first: &'p [u8], second: &'p [u8]) -> Self {
         SignedData {
-            ranges: [first, second],
+            parts: [first, second, &[]],
+            count: 2,
         }
     }
 
-    /// The two byte ranges, in file order. A digest is computed over their
-    /// concatenation.
-    pub fn ranges(&self) -> [&'p [u8]; 2] {
-        self.ranges
+    /// Signed bytes split as `original | first | second` (a prepared signature).
+    pub(crate) fn from_parts(original: &'p [u8], first: &'p [u8], second: &'p [u8]) -> Self {
+        SignedData {
+            parts: [original, first, second],
+            count: 3,
+        }
+    }
+
+    /// The signed bytes as slices in file order. A digest is computed over
+    /// their concatenation: feed them to the hash one after the other.
+    pub fn parts(&self) -> &[&'p [u8]] {
+        &self.parts[..self.count]
     }
 
     /// Total number of signed bytes.
     pub fn len(&self) -> usize {
-        self.ranges[0].len() + self.ranges[1].len()
+        self.parts().iter().map(|p| p.len()).sum()
     }
 
     /// `true` if no bytes are covered (never the case for a prepared signature).
@@ -69,10 +88,10 @@ impl<'p> SignedData<'p> {
         self.len() == 0
     }
 
-    /// The signed bytes concatenated (convenience; digests should rather be
-    /// fed the two ranges directly).
+    /// The signed bytes concatenated (convenience: it copies the document;
+    /// digests should rather be fed the [`SignedData::parts`]).
     pub fn to_vec(&self) -> Vec<u8> {
-        [self.ranges[0], self.ranges[1]].concat()
+        self.parts().concat()
     }
 }
 
@@ -277,7 +296,28 @@ pub fn sign(doc: &Document<'_>, options: &SignOptions, signer: &dyn Signer) -> R
         .reserved_size
         .or_else(|| signer.estimated_size())
         .unwrap_or(prepare::DEFAULT_RESERVED_SIZE);
-    sign_with(doc, options, options.sub_filter, reserved, signer)
+    sign_with(doc, options, options.sub_filter, reserved, signer, Output::Document)
+}
+
+/// Like [`sign`], but returns only the new revision: the bytes to append to
+/// the original document (e.g. to the file, opened in append mode). The
+/// original bytes are neither copied nor kept in memory twice, which matters
+/// for large documents.
+pub fn sign_appended(doc: &Document<'_>, options: &SignOptions, signer: &dyn Signer) -> Result<Vec<u8>> {
+    let reserved = options
+        .reserved_size
+        .or_else(|| signer.estimated_size())
+        .unwrap_or(prepare::DEFAULT_RESERVED_SIZE);
+    sign_with(doc, options, options.sub_filter, reserved, signer, Output::Appended)
+}
+
+/// What [`sign_with`] returns.
+#[derive(Clone, Copy)]
+pub(crate) enum Output {
+    /// The whole signed document.
+    Document,
+    /// Only the new revision.
+    Appended,
 }
 
 /// [`sign`] with a resolved `/SubFilter` and reserved size.
@@ -287,10 +327,14 @@ pub(crate) fn sign_with(
     sub_filter: SubFilter,
     reserved: usize,
     signer: &dyn Signer,
+    output: Output,
 ) -> Result<Vec<u8>> {
     let prepared = prepare::prepare_with(doc, options, sub_filter, reserved)?;
     let signature = signer.sign(&prepared.signed_data())?;
-    prepared.embed(&signature)
+    match output {
+        Output::Document => prepared.embed(&signature),
+        Output::Appended => prepared.embed_appended(&signature),
+    }
 }
 
 impl Document<'_> {

@@ -26,22 +26,29 @@ const SIG_FLAGS: i64 = 1 | 2;
 /// A document with a new, still empty, signature: ready to be signed.
 ///
 /// The bytes to sign are [`PreparedSignature::signed_data`]; the result is
-/// written with [`PreparedSignature::embed`].
+/// written with [`PreparedSignature::embed`] (whole document) or
+/// [`PreparedSignature::embed_appended`] (new revision only).
+///
+/// It borrows the original document bytes and owns only the new revision:
+/// the original is never copied while preparing and signing.
 #[derive(Debug, Clone)]
-pub struct PreparedSignature {
-    bytes: Vec<u8>,
+pub struct PreparedSignature<'a> {
+    original: &'a [u8],
+    /// The new revision, with a zero-filled placeholder.
+    appended: Vec<u8>,
     byte_range: [usize; 4],
     capacity: usize,
     field_name: String,
 }
 
-impl PreparedSignature {
+impl<'a> PreparedSignature<'a> {
     /// Name of the new signature field.
     pub fn field_name(&self) -> &str {
         &self.field_name
     }
 
-    /// The `/ByteRange`: `[0, gap start, gap end, length after the gap]`.
+    /// The `/ByteRange`: `[0, gap start, gap end, length after the gap]`,
+    /// as offsets in the whole document (original bytes included).
     pub fn byte_range(&self) -> [usize; 4] {
         self.byte_range
     }
@@ -51,30 +58,63 @@ impl PreparedSignature {
         self.capacity
     }
 
-    /// The whole prepared document, with a zero-filled placeholder.
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+    /// The original document bytes (unchanged).
+    pub fn original(&self) -> &'a [u8] {
+        self.original
     }
 
-    /// The bytes covered by the signature (everything but the placeholder).
+    /// The new revision, with a zero-filled placeholder. The prepared
+    /// document is [`PreparedSignature::original`] followed by these bytes.
+    pub fn appended(&self) -> &[u8] {
+        &self.appended
+    }
+
+    /// The whole prepared (still unsigned) document. This copies the
+    /// original bytes.
+    pub fn to_vec(&self) -> Vec<u8> {
+        [self.original, &self.appended].concat()
+    }
+
+    /// The bytes covered by the signature (everything but the placeholder),
+    /// without copying the document.
     pub fn signed_data(&self) -> SignedData<'_> {
-        let [_, gap_start, gap_end, _] = self.byte_range;
-        SignedData::from_ranges(&self.bytes[..gap_start], &self.bytes[gap_end..])
+        let (start, end) = self.gap_in_appended();
+        SignedData::from_parts(self.original, &self.appended[..start], &self.appended[end..])
     }
 
     /// Writes `signature` (e.g. DER-encoded CMS) into the placeholder and
     /// returns the signed document. The remaining placeholder space stays
     /// zero-filled, as usual.
-    pub fn embed(mut self, signature: &[u8]) -> Result<Vec<u8>> {
+    pub fn embed(self, signature: &[u8]) -> Result<Vec<u8>> {
+        let original = self.original;
+        let appended = self.embed_appended(signature)?;
+        let mut out = Vec::with_capacity(original.len() + appended.len());
+        out.extend_from_slice(original);
+        out.extend_from_slice(&appended);
+        Ok(out)
+    }
+
+    /// Like [`PreparedSignature::embed`], but returns only the new revision:
+    /// the bytes to append to the original document. The original is not
+    /// copied.
+    pub fn embed_appended(mut self, signature: &[u8]) -> Result<Vec<u8>> {
         if signature.len() > self.capacity {
             return Err(Error::InvalidInput("signature larger than the reserved space"));
         }
-        let start = self.byte_range[1] + 1; // After '<'.
-        for (i, b) in signature.iter().enumerate() {
-            let hex = format!("{b:02X}");
-            self.bytes[start + 2 * i..start + 2 * i + 2].copy_from_slice(hex.as_bytes());
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let (start, _) = self.gap_in_appended();
+        let digits = &mut self.appended[start + 1..]; // After '<'.
+        for (pair, &b) in digits.chunks_exact_mut(2).zip(signature) {
+            pair[0] = HEX[usize::from(b >> 4)];
+            pair[1] = HEX[usize::from(b & 0x0F)];
         }
-        Ok(self.bytes)
+        Ok(self.appended)
+    }
+
+    /// The placeholder (`<` to `>` inclusive) as offsets in `appended`.
+    fn gap_in_appended(&self) -> (usize, usize) {
+        let base = self.original.len();
+        (self.byte_range[1] - base, self.byte_range[2] - base)
     }
 }
 
@@ -87,7 +127,7 @@ impl PreparedSignature {
 /// Without an explicit [`SignOptions::reserved_size`], 16384 bytes are
 /// reserved (no signer is known here; [`sign`](super::sign) sizes the space
 /// from the signer's estimate).
-pub fn prepare<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<PreparedSignature> {
+pub fn prepare<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<PreparedSignature<'a>> {
     let capacity = options.reserved_size.unwrap_or(DEFAULT_RESERVED_SIZE);
     prepare_with(doc, options, options.sub_filter, capacity)
 }
@@ -99,7 +139,7 @@ pub(crate) fn prepare_with<'a>(
     options: &SignOptions,
     sub_filter: SubFilter,
     capacity: usize,
-) -> Result<PreparedSignature> {
+) -> Result<PreparedSignature<'a>> {
     if capacity == 0 || capacity > MAX_RESERVED {
         return Err(Error::InvalidInput(
             "reserved signature size must be between 1 byte and 16 MiB",
@@ -177,8 +217,11 @@ pub(crate) fn prepare_with<'a>(
 
     let (body, contents_at, byte_range_at) = signature_body(options, sub_filter, capacity, time);
     update.set_raw(sig_id, body);
-    let written = update.write_with_offsets()?;
-    let mut bytes = written.bytes;
+    let written = update.write_appended_with_offsets()?;
+    let original = doc.data();
+    let mut appended = written.appended;
+    let total = original.len() + appended.len();
+    // Offsets are in the whole document; the body is always in the new revision.
     let base = *written
         .body_offsets
         .get(&sig_id.number)
@@ -186,16 +229,17 @@ pub(crate) fn prepare_with<'a>(
 
     let gap_start = base + contents_at;
     let gap_end = gap_start + 2 + 2 * capacity;
-    let byte_range = [0, gap_start, gap_end, bytes.len() - gap_end];
+    let byte_range = [0, gap_start, gap_end, total - gap_end];
     let numbers = format!("{} {} {}", byte_range[1], byte_range[2], byte_range[3]);
     if numbers.len() > BYTE_RANGE_FIELD {
         return Err(Error::LimitExceeded("file too large for the byte range placeholder"));
     }
-    let at = base + byte_range_at;
-    bytes[at..at + numbers.len()].copy_from_slice(numbers.as_bytes());
+    let at = base + byte_range_at - original.len();
+    appended[at..at + numbers.len()].copy_from_slice(numbers.as_bytes());
 
     Ok(PreparedSignature {
-        bytes,
+        original,
+        appended,
         byte_range,
         capacity,
         field_name,

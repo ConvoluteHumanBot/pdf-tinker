@@ -11,12 +11,12 @@ use common::*;
 use pdfrs::sign::{self, Coverage, SignOptions, SignedData, SubFilter};
 use pdfrs::{Document, Error, Object, Rect};
 
-/// FNV-1a over both ranges, repeated to 32 bytes: deterministic and
+/// FNV-1a over the signed bytes, repeated to 32 bytes: deterministic and
 /// sensitive to every signed byte.
 fn fake_signature(data: &SignedData<'_>) -> pdfrs::Result<Vec<u8>> {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for range in data.ranges() {
-        for &b in range {
+    for range in data.parts() {
+        for &b in *range {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
@@ -158,23 +158,61 @@ fn prepare_then_embed_in_two_steps() {
     assert_eq!(prepared.field_name(), "Approval");
     assert_eq!(prepared.capacity(), 1024);
     let [zero, gap_start, gap_end, rest] = prepared.byte_range();
+    let whole = prepared.to_vec();
     assert_eq!(zero, 0);
     assert_eq!(gap_end - gap_start, 2 + 2 * 1024);
-    assert_eq!(gap_end + rest, prepared.bytes().len());
-    assert_eq!(
-        prepared.signed_data().len(),
-        prepared.bytes().len() - (gap_end - gap_start)
-    );
+    assert_eq!(gap_end + rest, whole.len());
+    assert_eq!(prepared.original(), &base[..], "the original is borrowed as is");
+    assert_eq!(&whole[base.len()..], prepared.appended());
+    assert_eq!(prepared.signed_data().len(), whole.len() - (gap_end - gap_start));
+    // The signed parts are exactly the document minus the placeholder.
+    let expected = [&whole[..gap_start], &whole[gap_end..]].concat();
+    assert_eq!(prepared.signed_data().to_vec(), expected);
+    assert_eq!(&whole[gap_start..gap_end][..2], b"<0");
 
     // An unsigned prepared document is already a valid PDF.
-    let unsigned = Document::parse(prepared.bytes()).unwrap();
+    let unsigned = Document::parse(&whole).unwrap();
     assert_eq!(unsigned.signatures().unwrap()[0].field_name, "Approval");
 
     let too_big = vec![0xAB; 1025];
     assert!(matches!(prepared.clone().embed(&too_big), Err(Error::InvalidInput(_))));
-    let signed = prepared.embed(&[0xDE, 0xAD]).unwrap();
+    assert!(matches!(
+        prepared.clone().embed_appended(&too_big),
+        Err(Error::InvalidInput(_))
+    ));
+    let full = vec![0xFF; 1024]; // Fills the placeholder exactly.
+    let signed = prepared.clone().embed(&full).unwrap();
+    let sig = &Document::parse(&signed).unwrap().signatures().unwrap()[0];
+    assert_eq!(sig.contents, full);
+    let signed = prepared.clone().embed(&[0xDE, 0xAD]).unwrap();
     let sig = &Document::parse(&signed).unwrap().signatures().unwrap()[0];
     assert_eq!(&sig.contents[..2], &[0xDE, 0xAD]);
+    // The appended form is the same revision, without the original.
+    let appended = prepared.embed_appended(&[0xDE, 0xAD]).unwrap();
+    assert_eq!([&base[..], &appended].concat(), signed);
+}
+
+#[test]
+fn sign_appended_returns_only_the_new_revision() {
+    for base in [
+        text_document(&["BT /F1 12 Tf 72 720 Td (Append) Tj ET"]).build(),
+        text_document(&["BT /F1 12 Tf 72 720 Td (Append) Tj ET"]).build_compressed(),
+        // No end-of-line after %%EOF: the revision starts with one.
+        single_page("").trim_ascii_end().to_vec(),
+    ] {
+        let doc = Document::parse(&base).unwrap();
+        let whole = sign::sign(&doc, &options(), &fake_signature).unwrap();
+        let appended = sign::sign_appended(&doc, &options(), &fake_signature).unwrap();
+        assert_eq!([&base[..], &appended].concat(), whole);
+
+        let doc = Document::parse(&whole).unwrap();
+        assert!(!doc.is_repaired());
+        let s = &doc.signatures().unwrap()[0];
+        assert_eq!(s.coverage, Coverage::WholeDocument);
+        let [first, second] = s.signed_ranges(&whole).unwrap();
+        let expected = fake_signature(&SignedData::from_ranges(first, second)).unwrap();
+        assert_eq!(&s.contents[..expected.len()], &expected[..]);
+    }
 }
 
 #[test]

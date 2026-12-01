@@ -147,6 +147,7 @@ fn writing_and_signing_api() {
     update.set(id, Object::Integer(1));
     let _ = update.allocate();
     let _: &Document<'_> = update.document();
+    let _: pdfrs::Result<Vec<u8>> = update.write_appended();
 
     let options = SignOptions::default()
         .with_field_name("F")
@@ -159,15 +160,14 @@ fn writing_and_signing_api() {
         .with_location("l")
         .with_contact_info("c")
         .with_signing_time(std::time::UNIX_EPOCH);
-    let prepared: PreparedSignature = pdfrs::sign::prepare(&doc, &options).unwrap();
+    let prepared: PreparedSignature<'_> = pdfrs::sign::prepare(&doc, &options).unwrap();
     let data: SignedData<'_> = prepared.signed_data();
-    let (_ranges, _len, _empty, _vec) = (data.ranges(), data.len(), data.is_empty(), data.to_vec());
-    let _ = (
-        prepared.byte_range(),
-        prepared.capacity(),
-        prepared.field_name(),
-        prepared.bytes(),
-    );
+    let (_parts, _len, _empty, _vec): (&[&[u8]], usize, bool, Vec<u8>) =
+        (data.parts(), data.len(), data.is_empty(), data.to_vec());
+    let _ = SignedData::from_ranges(b"a", b"b");
+    let _: (&[u8], &[u8], Vec<u8>) = (prepared.original(), prepared.appended(), prepared.to_vec());
+    let _ = (prepared.byte_range(), prepared.capacity(), prepared.field_name());
+    let _: Vec<u8> = prepared.clone().embed_appended(&[1]).unwrap();
 
     struct Fixed;
     impl Signer for Fixed {
@@ -178,6 +178,7 @@ fn writing_and_signing_api() {
     assert_eq!(Fixed.estimated_size(), None);
     let _: Option<usize> = options.reserved_size;
     assert_eq!(SignOptions::default().reserved_size, None);
+    let _: Vec<u8> = pdfrs::sign::sign_appended(&doc, &options, &Fixed).unwrap();
     let signed = pdfrs::sign::sign(&doc, &options, &Fixed).unwrap();
     let doc = Document::parse(&signed).unwrap();
     let sigs: Vec<SignatureInfo> = doc.signatures().unwrap();

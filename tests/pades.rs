@@ -345,6 +345,41 @@ fn explicit_reserved_size_is_used_as_is() {
 }
 
 #[test]
+fn rsa_signatures_match_the_reference_implementation() {
+    // PKCS#1 v1.5 is deterministic: pdfrs (signing a hash with the borrowed
+    // key) must produce the same bytes as the rsa crate's message signer.
+    use rand_chacha::rand_core::SeedableRng;
+    use rsa::signature::{SignatureEncoding, Signer};
+    let rsa_key = rsa::RsaPrivateKey::new(&mut rand_chacha::ChaCha20Rng::seed_from_u64(11), 2048).unwrap();
+    let key =
+        PrivateKey::from_pkcs8_der(rsa::pkcs8::EncodePrivateKey::to_pkcs8_der(&rsa_key).unwrap().as_bytes()).unwrap();
+    let message = b"signed attributes";
+    let expected = [
+        (
+            DigestAlgorithm::Sha256,
+            rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(rsa_key.clone())
+                .sign(message)
+                .to_vec(),
+        ),
+        (
+            DigestAlgorithm::Sha384,
+            rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha384>::new(rsa_key.clone())
+                .sign(message)
+                .to_vec(),
+        ),
+        (
+            DigestAlgorithm::Sha512,
+            rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha512>::new(rsa_key)
+                .sign(message)
+                .to_vec(),
+        ),
+    ];
+    for (digest, reference) in expected {
+        assert_eq!(key.sign_raw(message, digest).unwrap(), reference, "{digest:?}");
+    }
+}
+
+#[test]
 fn pem_loading() {
     let pki = Pki::new();
     let key = p256_key(4);
