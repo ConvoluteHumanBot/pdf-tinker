@@ -49,12 +49,11 @@ use crate::error::Result;
 use crate::sign::{SignOptions, SignatureInfo};
 
 /// Signs `doc` with `signer`, setting the `/SubFilter` from the signer's
-/// format and reserving at least [`CmsSigner::estimated_size`] bytes.
+/// format. Unless [`SignOptions::reserved_size`] is set, exactly
+/// [`CmsSigner::estimated_size`] bytes are reserved for the signature.
 pub fn sign(doc: &Document<'_>, options: &SignOptions, signer: &CmsSigner) -> Result<Vec<u8>> {
-    let mut options = options.clone();
-    options.sub_filter = signer.sub_filter();
-    options.reserved_size = options.reserved_size.max(signer.estimated_size());
-    crate::sign::sign(doc, &options, signer)
+    let reserved = options.reserved_size.unwrap_or_else(|| signer.estimated_size());
+    crate::sign::sign_with(doc, options, signer.sub_filter(), reserved, signer)
 }
 
 impl Document<'_> {

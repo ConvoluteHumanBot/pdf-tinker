@@ -111,6 +111,18 @@ impl KeyAlgorithm {
             (_, DigestAlgorithm::Sha512) => oid::ECDSA_SHA512,
         }
     }
+
+    /// Longest signature for this key type: the DER `ECDSA-Sig-Value`
+    /// maximum for ECDSA, and 512 bytes (keys up to 4096 bits) for RSA,
+    /// whose modulus size the type alone does not tell.
+    pub(crate) fn max_signature_len(self) -> usize {
+        match self {
+            KeyAlgorithm::Rsa => 512,
+            // SEQUENCE header + two INTEGERs of up to 33 / 49 bytes (sign byte).
+            KeyAlgorithm::EcdsaP256 => 2 + 2 * (2 + 33),
+            KeyAlgorithm::EcdsaP384 => 2 + 2 * (2 + 49),
+        }
+    }
 }
 
 /// Low-level signing primitive: software keys, PKCS#11 tokens, remote
@@ -124,6 +136,15 @@ pub trait RawSigner: Send + Sync {
     /// `digest`. Returns a PKCS#1 v1.5 signature for RSA, or a DER-encoded
     /// `ECDSA-Sig-Value` for ECDSA.
     fn sign_raw(&self, message: &[u8], digest: DigestAlgorithm) -> Result<Vec<u8>>;
+
+    /// Upper bound of the length of [`RawSigner::sign_raw`] results, used to
+    /// size the space reserved in the document. The default depends on
+    /// [`RawSigner::algorithm`]: 512 bytes for RSA (keys up to 4096 bits;
+    /// override it for larger keys, or to save space with smaller ones) and
+    /// the DER maximum for ECDSA (72 bytes for P-256, 104 for P-384).
+    fn max_signature_len(&self) -> usize {
+        self.algorithm().max_signature_len()
+    }
 }
 
 enum KeyInner {
@@ -200,6 +221,13 @@ impl RawSigner for PrivateKey {
             KeyInner::Rsa(_) => KeyAlgorithm::Rsa,
             KeyInner::P256(_) => KeyAlgorithm::EcdsaP256,
             KeyInner::P384(_) => KeyAlgorithm::EcdsaP384,
+        }
+    }
+
+    fn max_signature_len(&self) -> usize {
+        match &self.0 {
+            KeyInner::Rsa(k) => rsa::traits::PublicKeyParts::size(k.as_ref()),
+            _ => self.algorithm().max_signature_len(),
         }
     }
 

@@ -82,6 +82,15 @@ pub trait Signer {
     /// Returns the signature to embed in `/Contents`, typically a
     /// DER-encoded CMS `SignedData` over the digest of `data`.
     fn sign(&self, data: &SignedData<'_>) -> Result<Vec<u8>>;
+
+    /// An upper bound, in bytes, for the signatures this signer returns.
+    /// [`sign`] reserves exactly this much space when
+    /// [`SignOptions::reserved_size`] is `None`, so a tight bound keeps
+    /// signed files small. The default, `None`, means unknown: [`sign`] then
+    /// reserves 16384 bytes.
+    fn estimated_size(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl<F> Signer for F
@@ -145,7 +154,7 @@ impl DocMdpPermissions {
 ///
 /// `#[non_exhaustive]`: build it with [`SignOptions::default`] and the
 /// `with_*` methods.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct SignOptions {
     /// Name of the new signature field. Default: the first free
@@ -159,9 +168,13 @@ pub struct SignOptions {
     /// `/SubFilter` of the signature. Default: `adbe.pkcs7.detached`.
     pub sub_filter: SubFilter,
     /// Bytes reserved for the signature value. The placeholder takes twice
-    /// as many bytes in the file (hex). Default: 16384, enough for a CMS
-    /// signature with a certificate chain and a timestamp.
-    pub reserved_size: usize,
+    /// as many bytes in the file (hex). Default: `None`, automatic: the
+    /// signer's [`Signer::estimated_size`] in [`sign`] and `pades::sign`
+    /// (feature `pades`), 12288 bytes for document
+    /// timestamps, otherwise (or when the signer gives no estimate) 16384
+    /// bytes. An explicit size is used as is: signing fails if the
+    /// signature does not fit.
+    pub reserved_size: Option<usize>,
     /// `/Name`: the signer's name.
     pub signer_name: Option<String>,
     /// `/Reason` for signing.
@@ -178,25 +191,6 @@ pub struct SignOptions {
     /// Makes this a certification signature with the given permissions.
     /// Default: `None` (approval signature).
     pub certification: Option<DocMdpPermissions>,
-}
-
-impl Default for SignOptions {
-    fn default() -> Self {
-        SignOptions {
-            field_name: None,
-            page: 0,
-            rect: None,
-            sub_filter: SubFilter::default(),
-            reserved_size: 16384,
-            signer_name: None,
-            reason: None,
-            location: None,
-            contact_info: None,
-            signing_time: None,
-            appearance: None,
-            certification: None,
-        }
-    }
 }
 
 impl SignOptions {
@@ -224,9 +218,9 @@ impl SignOptions {
         self
     }
 
-    /// Sets [`SignOptions::reserved_size`].
+    /// Sets [`SignOptions::reserved_size`] to an explicit size.
     pub fn with_reserved_size(mut self, bytes: usize) -> Self {
-        self.reserved_size = bytes;
+        self.reserved_size = Some(bytes);
         self
     }
 
@@ -275,8 +269,26 @@ impl SignOptions {
 
 /// Prepares a signature, asks `signer` for the signature value and embeds
 /// it. Returns the signed document (original bytes plus the new revision).
+///
+/// Without an explicit [`SignOptions::reserved_size`], the space reserved
+/// for the signature is the signer's [`Signer::estimated_size`].
 pub fn sign(doc: &Document<'_>, options: &SignOptions, signer: &dyn Signer) -> Result<Vec<u8>> {
-    let prepared = prepare(doc, options)?;
+    let reserved = options
+        .reserved_size
+        .or_else(|| signer.estimated_size())
+        .unwrap_or(prepare::DEFAULT_RESERVED_SIZE);
+    sign_with(doc, options, options.sub_filter, reserved, signer)
+}
+
+/// [`sign`] with a resolved `/SubFilter` and reserved size.
+pub(crate) fn sign_with(
+    doc: &Document<'_>,
+    options: &SignOptions,
+    sub_filter: SubFilter,
+    reserved: usize,
+    signer: &dyn Signer,
+) -> Result<Vec<u8>> {
+    let prepared = prepare::prepare_with(doc, options, sub_filter, reserved)?;
     let signature = signer.sign(&prepared.signed_data())?;
     prepared.embed(&signature)
 }

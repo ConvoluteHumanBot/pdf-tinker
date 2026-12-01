@@ -165,7 +165,9 @@ Next (see the README roadmap):
     - pyHanko (in `~/pdfrs-bench/venv`) validates all levels as intact, valid and trusted.
     - On the corpus, pdfrs verification agrees with pyHanko on all real third-party signatures.
     - Re-run the pyHanko check with `PDFRS_PADES_OUT=<dir> cargo test --features pades --test pades write_samples`, then validate `<dir>/*.pdf` with `root.pem` as the trust root.
-- [ ] Signing efficiency (next, maintainer's request): establish a baseline benchmark first, then optimise.
+- [ ] Signing efficiency (maintainer's request). Baseline measured (stage profile: `profile_sign` in pdf-bench). Time is ~90% cryptography: RSA-2048 key op ~0.8 ms, SHA-256 ~0.25 ms/MB (already at SHA-NI speed); parse + prepare + embed 30–90 µs.
+  - [x] Exact signature space: `SignOptions::reserved_size` is `Option` (None = automatic). `Signer::estimated_size` sizes it in `sign`; `CmsSigner::estimated_size` builds the CMS once with a dummy signature of `RawSigner::max_signature_len` bytes, + 32 bytes slack (+ 12 KB with a timestamp). Added bytes per signature: ~33 KB → 3.7 KB.
+  - [ ] Avoid the full-file copy in `prepare` (keep only the appended revision, hash the original in place, `write_to`): halves peak memory on large files.
 - [ ] Later: certificate trust validation (chains, OCSP/CRL checking), FieldMDP, RSASSA-PSS, PKCS#12.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets

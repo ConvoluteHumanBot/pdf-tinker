@@ -28,6 +28,7 @@ pub struct Pkcs11Signer {
     session: Mutex<Session>,
     key: ObjectHandle,
     algorithm: KeyAlgorithm,
+    max_signature_len: usize,
     // Keeps the module loaded for as long as the session lives.
     _module: Pkcs11,
 }
@@ -69,7 +70,14 @@ impl Pkcs11Signer {
             .first()
             .ok_or_else(|| Error::Crypto(format!("PKCS#11 private key {key_label:?} not found")))?;
         let attrs = session
-            .get_attributes(key, &[AttributeType::KeyType, AttributeType::EcParams])
+            .get_attributes(
+                key,
+                &[
+                    AttributeType::KeyType,
+                    AttributeType::EcParams,
+                    AttributeType::ModulusBits,
+                ],
+            )
             .map_err(crypto_err)?;
         let key_type = attrs.iter().find_map(|a| match a {
             Attribute::KeyType(t) => Some(*t),
@@ -93,10 +101,20 @@ impl Pkcs11Signer {
             }
             _ => return Err(Error::Crypto("unsupported PKCS#11 key type".into())),
         };
+        // RSA signatures are as long as the modulus (if the token tells it).
+        let modulus_bits = attrs.iter().find_map(|a| match a {
+            Attribute::ModulusBits(bits) => Some(usize::from(*bits)),
+            _ => None,
+        });
+        let max_signature_len = match (algorithm, modulus_bits) {
+            (KeyAlgorithm::Rsa, Some(bits)) if bits > 0 => bits.div_ceil(8),
+            _ => algorithm.max_signature_len(),
+        };
         Ok(Pkcs11Signer {
             session: Mutex::new(session),
             key,
             algorithm,
+            max_signature_len,
             _module: pkcs11,
         })
     }
@@ -105,6 +123,10 @@ impl Pkcs11Signer {
 impl RawSigner for Pkcs11Signer {
     fn algorithm(&self) -> KeyAlgorithm {
         self.algorithm
+    }
+
+    fn max_signature_len(&self) -> usize {
+        self.max_signature_len
     }
 
     fn sign_raw(&self, message: &[u8], digest: DigestAlgorithm) -> Result<Vec<u8>> {

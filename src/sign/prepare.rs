@@ -16,6 +16,8 @@ use crate::write::{IncrementalUpdate, name, text_string, write_object};
 const BYTE_RANGE_FIELD: usize = 32;
 /// Upper bound for [`SignOptions::reserved_size`] (16 MiB).
 const MAX_RESERVED: usize = 1 << 24;
+/// Reserved size when neither the options nor the signer give one.
+pub(crate) const DEFAULT_RESERVED_SIZE: usize = 16384;
 /// Widget annotation flags: Print (4) + Locked (128).
 const WIDGET_FLAGS: i64 = 4 | 128;
 /// AcroForm `/SigFlags`: SignaturesExist (1) + AppendOnly (2).
@@ -81,8 +83,23 @@ impl PreparedSignature {
 /// Reads only the trailer, the catalog, the AcroForm and the target page.
 /// Fails for repaired documents (no valid revision chain to append to) and
 /// for documents whose catalog or target page is not an indirect object.
+///
+/// Without an explicit [`SignOptions::reserved_size`], 16384 bytes are
+/// reserved (no signer is known here; [`sign`](super::sign) sizes the space
+/// from the signer's estimate).
 pub fn prepare<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<PreparedSignature> {
-    let capacity = options.reserved_size;
+    let capacity = options.reserved_size.unwrap_or(DEFAULT_RESERVED_SIZE);
+    prepare_with(doc, options, options.sub_filter, capacity)
+}
+
+/// [`prepare`] with a resolved `/SubFilter` and reserved size (these
+/// override the options, which are not cloned).
+pub(crate) fn prepare_with<'a>(
+    doc: &Document<'a>,
+    options: &SignOptions,
+    sub_filter: SubFilter,
+    capacity: usize,
+) -> Result<PreparedSignature> {
     if capacity == 0 || capacity > MAX_RESERVED {
         return Err(Error::InvalidInput(
             "reserved signature size must be between 1 byte and 16 MiB",
@@ -114,7 +131,7 @@ pub fn prepare<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<Prepared
         .and_then(Object::as_reference)
         .ok_or(Error::InvalidInput("the catalog is not an indirect object"))?;
 
-    let is_timestamp = options.sub_filter == SubFilter::EtsiRfc3161;
+    let is_timestamp = sub_filter == SubFilter::EtsiRfc3161;
     if options.certification.is_some() {
         if is_timestamp {
             return Err(Error::InvalidInput("a document timestamp cannot certify a document"));
@@ -158,7 +175,7 @@ pub fn prepare<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<Prepared
         update.set(root_id, Object::Dictionary(catalog));
     }
 
-    let (body, contents_at, byte_range_at) = signature_body(options, time);
+    let (body, contents_at, byte_range_at) = signature_body(options, sub_filter, capacity, time);
     update.set_raw(sig_id, body);
     let written = update.write_with_offsets()?;
     let mut bytes = written.bytes;
@@ -345,22 +362,27 @@ fn register<'a>(doc: &Document<'a>, update: &mut IncrementalUpdate<'_, 'a>, form
 /// Serializes the signature dictionary with fixed-size placeholders.
 /// Returns the body and the offsets (within it) of the `/Contents` `<` and
 /// of the byte range field.
-fn signature_body(options: &SignOptions, time: std::time::SystemTime) -> (Vec<u8>, usize, usize) {
-    let is_timestamp = options.sub_filter == SubFilter::EtsiRfc3161;
-    let mut b = Vec::with_capacity(2 * options.reserved_size + 512);
+fn signature_body(
+    options: &SignOptions,
+    sub_filter: SubFilter,
+    capacity: usize,
+    time: std::time::SystemTime,
+) -> (Vec<u8>, usize, usize) {
+    let is_timestamp = sub_filter == SubFilter::EtsiRfc3161;
+    let mut b = Vec::with_capacity(2 * capacity + 512);
     b.extend_from_slice(if is_timestamp {
         b"<< /Type /DocTimeStamp /Filter /Adobe.PPKLite /SubFilter "
     } else {
         b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter "
     });
-    write_object(&mut b, &name(options.sub_filter.name()));
+    write_object(&mut b, &name(sub_filter.name()));
     b.extend_from_slice(b" /ByteRange [0 ");
     let byte_range_at = b.len();
     b.extend(std::iter::repeat_n(b' ', BYTE_RANGE_FIELD));
     b.extend_from_slice(b"] /Contents ");
     let contents_at = b.len();
     b.push(b'<');
-    b.extend(std::iter::repeat_n(b'0', 2 * options.reserved_size));
+    b.extend(std::iter::repeat_n(b'0', 2 * capacity));
     b.push(b'>');
     if is_timestamp {
         // Document timestamps carry no signer metadata.

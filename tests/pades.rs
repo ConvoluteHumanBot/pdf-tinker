@@ -232,6 +232,118 @@ fn p384_and_rsa_keys() {
     }
 }
 
+/// Length of the DER element at the start of `bytes` (the signature value,
+/// followed by the placeholder's zero padding).
+fn der_len(bytes: &[u8]) -> usize {
+    match bytes[1] {
+        n if n < 0x80 => 2 + n as usize,
+        n => {
+            let k = (n & 0x7F) as usize;
+            2 + k + bytes[2..2 + k].iter().fold(0usize, |acc, &b| acc << 8 | b as usize)
+        }
+    }
+}
+
+/// Bytes reserved for the (only) signature of `signed`, and the length of
+/// the signature actually written.
+fn reserved_and_used(signed: &[u8]) -> (usize, usize) {
+    let doc = Document::parse(signed).unwrap();
+    let info = doc.signatures().unwrap().remove(0);
+    let gap = (info.byte_range[2] - info.byte_range[1]) as usize;
+    ((gap - 2) / 2, der_len(&info.contents))
+}
+
+#[test]
+fn reserved_space_fits_the_signature() {
+    use rand_chacha::rand_core::SeedableRng;
+    let pki = Pki::new();
+    let (p256, chain) = pki.p256_signer(2, 10, "CN=Alice,O=pdfrs");
+    let p256_pkcs7 = PrivateKey::from_pkcs8_der(p256_key(2).to_pkcs8_der().unwrap().as_bytes()).unwrap();
+    let p384 = p384::ecdsa::SigningKey::from_bytes(&[5u8; 48].into()).unwrap();
+    let p384_cert = pki.issue(
+        12,
+        "CN=P384",
+        SubjectPublicKeyInfoOwned::from_key(*p384.verifying_key()).unwrap(),
+        false,
+    );
+    let p384 = PrivateKey::from_pkcs8_der(p384.to_pkcs8_der().unwrap().as_bytes()).unwrap();
+    let rsa_key = rsa::RsaPrivateKey::new(&mut rand_chacha::ChaCha20Rng::seed_from_u64(7), 2048).unwrap();
+    let rsa_cert = pki.issue(
+        13,
+        "CN=RSA",
+        SubjectPublicKeyInfoOwned::from_key(rsa_key.to_public_key()).unwrap(),
+        false,
+    );
+    let rsa_key =
+        PrivateKey::from_pkcs8_der(rsa::pkcs8::EncodePrivateKey::to_pkcs8_der(&rsa_key).unwrap().as_bytes()).unwrap();
+    assert_eq!(rsa_key.max_signature_len(), 256);
+    assert_eq!(p256_pkcs7.max_signature_len(), 72);
+    assert_eq!(p384.max_signature_len(), 104);
+
+    let signers = [
+        CmsSigner::new(p256, chain.clone()).unwrap(),
+        CmsSigner::new(p256_pkcs7, chain).unwrap().pades(false),
+        CmsSigner::new(p384, vec![p384_cert])
+            .unwrap()
+            .with_digest(DigestAlgorithm::Sha384),
+        CmsSigner::new(rsa_key, vec![rsa_cert]).unwrap(),
+    ];
+    for signer in &signers {
+        let estimate = signer.estimated_size();
+        assert_eq!(pdfrs::sign::Signer::estimated_size(signer), Some(estimate));
+        let signed = pades::sign(&Document::parse(&contract()).unwrap(), &options(), signer).unwrap();
+        let (reserved, used) = reserved_and_used(&signed);
+        assert_eq!(reserved, estimate, "{signer:?}");
+        // Exact size plus 32 bytes of slack; ECDSA signatures may also be a
+        // few bytes shorter than their maximum.
+        assert!(
+            used <= reserved && reserved - used <= 40,
+            "{signer:?}: {used} of {reserved}"
+        );
+        assert!(
+            Document::parse(&signed).unwrap().verify_signatures().unwrap()[0]
+                .1
+                .is_intact()
+        );
+
+        // The generic entry point sizes the space from the same estimate.
+        let options = options().with_sub_filter(signer.sub_filter());
+        let signed = pdfrs::sign::sign(&Document::parse(&contract()).unwrap(), &options, signer).unwrap();
+        assert_eq!(reserved_and_used(&signed).0, estimate);
+    }
+
+    // A timestamp adds a fixed reserve for the token.
+    let (key, chain) = pki.p256_signer(2, 10, "CN=Alice,O=pdfrs");
+    let plain = CmsSigner::new(key, chain).unwrap();
+    let base = plain.estimated_size();
+    let stamped = plain.with_timestamp(pki.tsa(fixed_time()));
+    assert_eq!(stamped.estimated_size(), base + 12 * 1024);
+}
+
+#[test]
+fn explicit_reserved_size_is_used_as_is() {
+    let pki = Pki::new();
+    let (key, chain) = pki.p256_signer(2, 10, "CN=Alice");
+    let signer = CmsSigner::new(key, chain).unwrap();
+    let doc_bytes = contract();
+    let doc = Document::parse(&doc_bytes).unwrap();
+
+    let signed = pades::sign(&doc, &options().with_reserved_size(20_000), &signer).unwrap();
+    assert_eq!(reserved_and_used(&signed).0, 20_000);
+    assert!(matches!(
+        pades::sign(&doc, &options().with_reserved_size(64), &signer),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Document timestamps reserve 12288 bytes by default, or what is asked.
+    let tsa = pki.tsa(fixed_time());
+    let stamped = pades::timestamp_document(&doc, &tsa, DigestAlgorithm::Sha256, &SignOptions::default()).unwrap();
+    assert_eq!(reserved_and_used(&stamped).0, 12 * 1024);
+    let small = SignOptions::default().with_reserved_size(4096);
+    let stamped = pades::timestamp_document(&doc, &tsa, DigestAlgorithm::Sha256, &small).unwrap();
+    assert_eq!(reserved_and_used(&stamped).0, 4096);
+}
+
 #[test]
 fn pem_loading() {
     let pki = Pki::new();
@@ -645,7 +757,10 @@ fn custom_raw_signer_plugs_in() {
     }
     let pki = Pki::new();
     let (key, chain) = pki.p256_signer(2, 10, "CN=Token");
-    let signer = CmsSigner::new(External(key), chain).unwrap();
+    let external = External(key);
+    // Without an override, the bound comes from the key type.
+    assert_eq!(external.max_signature_len(), 72);
+    let signer = CmsSigner::new(external, chain).unwrap();
     let signed = pades::sign(&Document::parse(&contract()).unwrap(), &options(), &signer).unwrap();
     assert!(
         Document::parse(&signed).unwrap().verify_signatures().unwrap()[0]

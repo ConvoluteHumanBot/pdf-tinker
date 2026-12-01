@@ -14,7 +14,8 @@ use super::cms::{Content, build_signed_data, signing_certificate_attr};
 use super::keys::{Certificate, DigestAlgorithm, PrivateKey, crypto_err, oid};
 use crate::document::Document;
 use crate::error::{Error, Result};
-use crate::sign::{SignOptions, SubFilter, prepare};
+use crate::sign::prepare::prepare_with;
+use crate::sign::{SignOptions, SubFilter};
 
 /// Transport to a timestamp authority (TSA). pdfrs builds the request and
 /// checks the response; the client only moves bytes, e.g. with an HTTP POST
@@ -223,18 +224,17 @@ impl TimestampClient for LocalTimestampAuthority {
 /// incremental update: a timestamp token over the whole document, as used
 /// by PAdES B-LTA to protect earlier signatures and validation data.
 ///
-/// `options` controls the field name, page and reserved size; signer
-/// metadata is not used by document timestamps.
+/// `options` controls the field name, page and reserved size (default
+/// 12288 bytes: the token size depends on the authority); signer metadata is
+/// not used by document timestamps.
 pub fn timestamp_document(
     doc: &Document<'_>,
     client: &dyn TimestampClient,
     digest: DigestAlgorithm,
     options: &SignOptions,
 ) -> Result<Vec<u8>> {
-    let mut options = options.clone();
-    options.sub_filter = SubFilter::EtsiRfc3161;
-    options.reserved_size = options.reserved_size.max(12 * 1024);
-    let prepared = prepare(doc, &options)?;
+    let reserved = options.reserved_size.unwrap_or(super::cms::TIMESTAMP_RESERVE);
+    let prepared = prepare_with(doc, options, SubFilter::EtsiRfc3161, reserved)?;
     let hashed = digest.digest(&prepared.signed_data().ranges());
     let token = fetch_token(client, digest, &hashed)?;
     prepared.embed(&token)

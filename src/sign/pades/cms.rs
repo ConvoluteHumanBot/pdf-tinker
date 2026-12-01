@@ -236,36 +236,101 @@ impl CmsSigner {
         }
     }
 
-    /// A safe upper bound for the signature size, to reserve in the
-    /// document: certificates, signature, attributes and, with a timestamp,
-    /// room for the token (which carries the TSA's own certificates).
+    /// An upper bound for the signature size, to reserve in the document.
+    ///
+    /// Without a timestamp it is the exact size of the CMS structure, built
+    /// once with a dummy signature of the key's maximum length
+    /// ([`RawSigner::max_signature_len`]), plus 32 bytes of slack. With a
+    /// timestamp, whose token size depends on the authority (it carries the
+    /// TSA's own certificates), 12288 bytes are added.
     pub fn estimated_size(&self) -> usize {
-        let certs: usize = self.chain.iter().map(|c| c.der().len()).sum();
-        let timestamp = if self.timestamp.is_some() { 12 * 1024 } else { 0 };
-        certs + 2048 + 1024 + timestamp
+        let probe = SizeProbe {
+            algorithm: self.key.algorithm(),
+            len: self.key.max_signature_len(),
+        };
+        let digest = self.digest.digest(&[]);
+        let exact = self
+            .signed_attributes()
+            .and_then(|extra| self.build(&probe, &digest, extra, None))
+            .map(|der| der.len())
+            // Unreachable in practice (the real signature would fail the same
+            // way); a generous bound keeps signing possible.
+            .unwrap_or_else(|_| self.chain.iter().map(|c| c.der().len()).sum::<usize>() + 3072);
+        let timestamp = if self.timestamp.is_some() { TIMESTAMP_RESERVE } else { 0 };
+        exact + SIZE_SLACK + timestamp
+    }
+
+    /// Signer-specific signed attributes: `signing-certificate-v2` (PAdES)
+    /// or `signing-time` (PKCS#7).
+    fn signed_attributes(&self) -> Result<Vec<Attribute>> {
+        Ok(if self.pades {
+            vec![signing_certificate_attr(&self.chain[0], self.digest)?]
+        } else {
+            let time = x509_cert::time::Time::try_from(SystemTime::now()).map_err(crypto_err)?;
+            vec![attribute(oid::SIGNING_TIME, any(&time)?)?]
+        })
+    }
+
+    fn build(
+        &self,
+        key: &dyn RawSigner,
+        digest: &[u8],
+        extra: Vec<Attribute>,
+        timestamp: Option<&dyn TimestampClient>,
+    ) -> Result<Vec<u8>> {
+        build_signed_data(
+            key,
+            &self.chain,
+            self.digest,
+            &Content {
+                content_type: oid::ID_DATA,
+                econtent: None,
+                digest,
+            },
+            extra,
+            timestamp,
+        )
+    }
+}
+
+/// Bytes added to the computed CMS size in [`CmsSigner::estimated_size`]:
+/// covers encodings whose length can vary between the estimate and the real
+/// signature (e.g. `signing-time` switching from UTCTime to GeneralizedTime).
+const SIZE_SLACK: usize = 32;
+
+/// Bytes reserved for a signature timestamp token in
+/// [`CmsSigner::estimated_size`] (the token's size depends on the TSA).
+pub(crate) const TIMESTAMP_RESERVE: usize = 12 * 1024;
+
+/// A stand-in key returning a maximum-length dummy signature, to measure the
+/// encoded CMS size without signing.
+struct SizeProbe {
+    algorithm: KeyAlgorithm,
+    len: usize,
+}
+
+impl RawSigner for SizeProbe {
+    fn algorithm(&self) -> KeyAlgorithm {
+        self.algorithm
+    }
+
+    fn sign_raw(&self, _: &[u8], _: DigestAlgorithm) -> Result<Vec<u8>> {
+        Ok(vec![0xFF; self.len])
+    }
+
+    fn max_signature_len(&self) -> usize {
+        self.len
     }
 }
 
 impl Signer for CmsSigner {
     fn sign(&self, data: &PdfSignedData<'_>) -> Result<Vec<u8>> {
         let digest = self.digest.digest(&data.ranges());
-        let extra = if self.pades {
-            vec![signing_certificate_attr(&self.chain[0], self.digest)?]
-        } else {
-            let time = x509_cert::time::Time::try_from(SystemTime::now()).map_err(crypto_err)?;
-            vec![attribute(oid::SIGNING_TIME, any(&time)?)?]
-        };
-        build_signed_data(
-            self.key.as_ref(),
-            &self.chain,
-            self.digest,
-            &Content {
-                content_type: oid::ID_DATA,
-                econtent: None,
-                digest: &digest,
-            },
-            extra,
-            self.timestamp.as_deref(),
-        )
+        let extra = self.signed_attributes()?;
+        self.build(self.key.as_ref(), &digest, extra, self.timestamp.as_deref())
+    }
+
+    fn estimated_size(&self) -> Option<usize> {
+        Some(CmsSigner::estimated_size(self))
     }
 }

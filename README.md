@@ -197,7 +197,7 @@ The next milestones, roughly in order:
 2. ~~**TrueType / CFF / Type 1 character tables.**~~ Done: fonts without `ToUnicode` (composite and simple) fall back to the embedded font program.
 3. ~~**Text location / search API.**~~ Done: `page_glyphs`, `search` / `search_page` with per-line rectangles. Text extraction and search are now **stable**; their refinements are listed under [Known limits](#known-limits-of-the-stable-components).
 4. **Encryption.** Standard security handler (RC4, AES-128/256) behind a `crypto` feature with external crypto crates.
-5. ~~**Incremental signing.**~~ Done: PAdES B-B to B-LTA, verification, timestamps, LTV, appearances, certification, PKCS#11. *Next:* efficiency of the signing path (benchmark baseline first), then certificate trust validation.
+5. ~~**Incremental signing.**~~ Done: PAdES B-B to B-LTA, verification, timestamps, LTV, appearances, certification, PKCS#11. *In progress:* efficiency of the signing path (baseline measured; the signature space is now sized exactly; next: avoid the full-file copy when preparing), then certificate trust validation.
 6. **Editing.** An owned, mutable object model and a writer (full rewrite and incremental save).
 7. **Performance work.** Memory-mapped input, benchmarks, SIMD in hot loops if profiling justifies it, parallel page extraction.
 8. **Rendering** (long term). Another `ContentSink` on top of the same interpreter.
@@ -217,13 +217,15 @@ Results for 14 real-world documents (December 2026, Intel Core Ultra 7 255H, WSL
 | OpenPDF | 12.6× slower | ~290 MB (JVM) |
 | pypdf | 29× slower | ~44 MB |
 
-| Signing (RSA-2048, SHA-256, incremental) | Speed vs pdfrs | Peak memory |
-|---|---|---|
-| **pdfrs** | 1× (0.8–1.2 ms per document) | 4–6 MB |
-| OpenPDF | 7.6× slower | ~180 MB (JVM) |
-| pyHanko | 64× slower | ~70 MB |
+| Signing (RSA-2048, SHA-256, incremental) | Speed vs pdfrs | Peak memory | Added to the file |
+|---|---|---|---|
+| **pdfrs** | 1× (0.9–1.5 ms per document) | 4–8 MB | 3.7 KB |
+| OpenPDF | 7.1× slower | ~180 MB (JVM) | 20.6 KB |
+| pyHanko | 64× slower | ~70 MB | 6.5 KB |
 
 - **pdfrs was the fastest library on every document** for both operations.
+- **Signing time is mostly cryptography.** The RSA-2048 private-key operation takes ~0.8 ms and hashing ~0.25 ms per MB; parsing, writing the new revision and embedding the signature take 30–90 µs. An ECDSA P-256 key signs about 9× faster.
+- **Signatures are sized exactly.** The space reserved for the signature is the CMS size computed from the key and certificate chain (plus 12 KB when a timestamp is added), not a fixed 16 KB.
 - **The signed outputs are all correct.** All 42 (14 documents × 3 libraries) were validated with pyHanko as intact, valid and trusted.
 - **Runtimes are included.** Peak memory counts each library's runtime (JVM, Python interpreter).
 

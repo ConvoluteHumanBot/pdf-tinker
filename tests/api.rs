@@ -175,6 +175,9 @@ fn writing_and_signing_api() {
             Ok(vec![1])
         }
     }
+    assert_eq!(Fixed.estimated_size(), None);
+    let _: Option<usize> = options.reserved_size;
+    assert_eq!(SignOptions::default().reserved_size, None);
     let signed = pdfrs::sign::sign(&doc, &options, &Fixed).unwrap();
     let doc = Document::parse(&signed).unwrap();
     let sigs: Vec<SignatureInfo> = doc.signatures().unwrap();
