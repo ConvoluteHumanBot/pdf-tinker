@@ -103,6 +103,15 @@ Prefer dependencies that are themselves free of `unsafe`. Runtime dependencies n
 - Filter changes must keep the differential tests against `miniz_oxide` passing (that crate is a dev-dependency only).
 - Golden corpus: `tests/corpus/*.pdf` + `.txt`. Output changes are reviewed through `git diff` after `PDFRS_BLESS=1`. Confidential PDFs go in `tests/corpus/private/` (gitignored). On a mismatch the test writes `<name>.actual.txt` (gitignored) next to the expected file. Compare the two, and only bless after confirming the change is an improvement. For private documents, summarise differences (character counts) rather than printing their text.
 
+## Stable components: text extraction and location/search
+
+As of 2026-12-01 the maintainer has marked **text extraction** (`text::TextExtractor`, `Document::extract_text`) and **text location/search** (`page_glyphs`, `search`, `search_page`, `Document::search`) as **stable**. Work on them is paused, and their remaining gaps are accepted, listed in README "Known limits of the stable components". Rules:
+
+- **Don't change their behaviour or API on your own initiative**, not even to fix a known limit, unless the maintainer asks. Propose it instead.
+- **Changes that touch shared layers** (fonts, content interpreter, layout, parser) must leave extraction output identical: the corpus test, including the private corpus, must pass without re-blessing. If an output change is intended, review the diff (`<name>.actual.txt`) and explain it before blessing.
+- **API changes** need `tests/api.rs` updates and are breaking changes (checked by `cargo semver-checks`).
+- **Keep the known-limits list current**: README section, plus the summary below.
+
 ## Status (work in progress)
 
 Done (v0.1, all tests green):
@@ -122,13 +131,17 @@ Next (see the README roadmap):
 - [ ] Populate `tests/corpus/` with more real-world PDFs and tune layout heuristics (`text/layout.rs`: `word_gap`, line tolerance 0.5×size, span join 0.3×size). The first 14 private documents agree with OpenPDF or pypdf on every page-content character; remaining MuPDF differences come from form fields (out of scope).
 - [x] Font-program fallback for *simple* fonts (`font::apply_font_program`): Type 1 / CFF built-in encodings, symbolic TrueType via the (3,0)/(1,0) cmap + Unicode cmap / `post` names, unknown `/Differences` names. Precedence per ISO 32000-1 9.6.6; the program is decoded only when it can matter. Never read the Mac (1,0) cmap back to get Unicode for simple fonts: it just reinterprets the code as Mac Roman (a corpus regression caught this, `…` became `Ö`).
 - [x] Text location/search API: `TextExtractor::page_glyphs`, `search_page`, `search`, `Document::search`. Search runs on exactly the text `page_text` returns (`layout::arrange_tracked`, the single layout path). Location tracking is off for plain extraction (no speed cost). Invariant checked on the corpus: sampled words of each page are found on that page (`corpus_search_finds_extracted_words`).
-- [ ] Search refinements: font-descriptor ascent/descent for boxes, de-hyphenation, accent-insensitive option, per-page index for many queries (each `search_page` call re-interprets the page today)
+- [x] **Text extraction and location/search marked stable** (see the section above)
 - [ ] Encryption (`crypto` feature): RC4, AES-128/256
 - [ ] Incremental signing strategy (AcroForm only, ByteRange hashing, CMS/PAdES)
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
-Known limitations: fonts subset without any character tables (no ToUnicode, no `cmap`/`post`) are unrecoverable, so pdfrs outputs nothing rather than the raw glyph numbers MuPDF/pypdf print; CID-keyed CFF fonts carry no glyph names; vertical writing is treated as horizontal; bold/italic standard fonts use regular-face widths; predefined CJK CMaps other than UCS2/UTF16 are approximated as 2-byte Identity.
+Known limits of the stable components (future work, full list in README):
+- **Fonts:** vertical writing laid out as horizontal; predefined CJK CMaps other than UCS2/UTF16 approximated as 2-byte Identity; CID-keyed CFF without ToUnicode unrecoverable; table-less subset fonts unrecoverable (output nothing, never guess); the simple-font program is skipped with an explicit base encoding and no unresolved Differences names; bold/italic standard-14 fonts use regular widths.
+- **Layout:** word-gap and line heuristics tuned on a small corpus; positional order reads multi-column pages row by row.
+- **Search:** boxes use estimated ascent/descent (0.8/0.2); no de-hyphenation; no accent-insensitive matching; no per-page index (each `search_page` re-interprets the page).
+- **Documents:** encrypted documents are rejected.
 
 ## Adding a new strategy
 

@@ -2,7 +2,7 @@
 
 A fast, memory-efficient PDF library in Rust built around **operation-specific parsing strategies**: each operation reads only the parts of the file it needs.
 
-> **Project status: early development (v0.1, unreleased).** Text extraction works and is covered by tests. Other operations are planned. Expect the API to change until 1.0.
+> **Project status: v0.1, unreleased.** **Text extraction and text location/search are stable**: feature-complete for now, with their remaining gaps tracked under [Known limits](#known-limits-of-the-stable-components). Other operations are planned. Until 1.0, the rest of the API may still change.
 
 ## Why another PDF library?
 
@@ -10,9 +10,9 @@ Most PDF libraries load the whole document into an object tree before doing anyt
 
 | Operation | What it reads | What it never builds |
 |---|---|---|
-| Text extraction *(available)* | page tree, content streams, fonts, form XObjects | images, form fields, annotations, a full object tree |
+| Text extraction *(stable)* | page tree, content streams, fonts, form XObjects | images, form fields, annotations, a full object tree |
+| Text location / search *(stable)* | same as text extraction, plus glyph geometry | anything else |
 | Signing in append mode *(planned)* | trailer, catalog, AcroForm, signature field | page contents, a full object tree |
-| Text location / search *(planned)* | same as text extraction, plus glyph geometry | anything else |
 | Editing *(planned)* | everything: a full, owned object model | n/a |
 
 Design principles:
@@ -103,13 +103,45 @@ cargo run --release --example extract -- file.pdf --stream-order
 | Vertical writing (CJK) | ⚠️ treated as horizontal |
 | Predefined CJK CMaps (other than UCS2/UTF16) | ⚠️ code lengths approximated |
 
+## Stability
+
+Text extraction (`pdfrs::text`: `TextExtractor`, `Document::extract_text`) and text location/search (`page_glyphs`, `search`, `search_page`, `Document::search`) are **stable**: their scope is complete for now and changes to them are deliberate.
+
+- **API.** Breaking changes are caught by `tests/api.rs` and by `cargo semver-checks` in CI, and need a version bump.
+- **Output.** The extracted text is pinned by golden files (`tests/corpus/`). Any change shows up as a diff that must be reviewed before it's accepted.
+- **Scope.** Only page content is read. Form fields and annotations stay out of scope by design.
+
+## Known limits of the stable components
+
+These are accepted gaps, kept here as a reminder for future work. None of them causes a crash or wrong-but-confident output except where noted.
+
+**Fonts and encodings**
+- Vertical writing (CJK, Identity-V) is laid out as horizontal text.
+- Predefined CJK CMaps other than the Unicode ones (UCS2/UTF16) are approximated as 2-byte Identity, so code lengths and CIDs can be wrong for those fonts. *(Can produce wrong text.)*
+- CID-keyed CFF fonts without `ToUnicode` carry no glyph names, so their text cannot be recovered.
+- Fonts subset without any character tables (no `ToUnicode`, no `cmap`/`post`) are unrecoverable. pdfrs outputs nothing instead of guessing.
+- Simple fonts with an explicit base encoding and no unresolved `/Differences` names never consult the embedded program, so codes that encoding leaves undefined stay empty.
+- Bold/italic standard-14 fonts without `/Widths` use the regular face's widths, which only affects spacing heuristics.
+
+**Layout**
+- Word gaps and line grouping are heuristics (`word_gap`, baseline tolerance) tuned on a small corpus. Positional order reads multi-column pages row by row across columns; `ReadingOrder::ContentStream` is the alternative.
+
+**Location and search**
+- Glyph boxes use estimated ascent/descent (0.8 / 0.2 of the font size), not the font descriptor's real values.
+- Words hyphenated across a line break ("exam-" / "ple") are not joined.
+- There is no accent-insensitive matching.
+- Each `search_page` call re-interprets the page. There is no index for running many queries on the same page.
+
+**Documents**
+- Encrypted documents are rejected (`Error::Encrypted`) until the encryption milestone.
+
 ## Work in progress and roadmap
 
 The next milestones, roughly in order:
 
 1. **Real-world validation.** Fill `tests/corpus/` with PDFs from many producers (Word, LaTeX, browsers, scanners with OCR, Acrobat) and refine the layout heuristics against them. *(Started: the first 14 documents agree with at least one reference library on every page-content character.)*
 2. ~~**TrueType / CFF / Type 1 character tables.**~~ Done: fonts without `ToUnicode` (composite and simple) fall back to the embedded font program.
-3. ~~**Text location / search API.**~~ Done: `page_glyphs`, `search` / `search_page` with per-line rectangles. *Next refinements:* real ascent/descent from font descriptors (boxes currently use 0.8 / 0.2 of the font size), de-hyphenation across line breaks, accent-insensitive matching, and an index for running many queries on the same page.
+3. ~~**Text location / search API.**~~ Done: `page_glyphs`, `search` / `search_page` with per-line rectangles. Text extraction and search are now **stable**; their refinements are listed under [Known limits](#known-limits-of-the-stable-components).
 4. **Encryption.** Standard security handler (RC4, AES-128/256) behind a `crypto` feature with external crypto crates.
 5. **Incremental signing.** A strategy that reads only the AcroForm, appends the signature field and a new xref section, and hashes the `/ByteRange` straight from the input buffer (CMS/PAdES through external crates, PKCS#11 for HSMs).
 6. **Editing.** An owned, mutable object model and a writer (full rewrite and incremental save).

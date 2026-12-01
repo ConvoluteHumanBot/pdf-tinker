@@ -1,5 +1,10 @@
 //! Text extraction strategy.
 //!
+//! **Status: stable.** Text extraction and text location/search are
+//! feature-complete for now. Their API is guarded by `tests/api.rs` and
+//! `cargo semver-checks`, and their output by the golden corpus. Accepted
+//! gaps are listed in the README ("Known limits of the stable components").
+//!
 //! Only what text extraction needs is touched: the page tree, the content
 //! streams, the fonts they use (encodings, `ToUnicode` maps and widths) and
 //! the form XObjects drawn by the content. Images and everything else are
