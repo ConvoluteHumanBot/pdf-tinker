@@ -15,24 +15,14 @@ env:
 # since a local composite action would itself need a checkout first).
 
 jobs:
-  # Linux is mandatory. Windows and macOS run on every push but are optional:
-  # their failures (or runner outages, frequent for macOS) do not fail the run.
+  # Every job in this workflow is mandatory. Windows and macOS tests are
+  # optional and live in ci-optional.yml: a job that never gets a runner
+  # (frequent for macOS) is cancelled, which `continue-on-error` does not
+  # cover, so keeping them here would mark this run as failed.
   test:
-    # (`cond && a || b` picks b when a is empty, so the condition is negated.)
-    name: Test (${{ matrix.os }})${{ !matrix.required && ' [optional]' || '' }}
-    runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ !matrix.required }}
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            required: true
-          - os: windows-latest
-            required: false
-          - os: macos-latest
-            required: false
     steps:
       - name: Checkout (SHA-256 repository)
         shell: bash
