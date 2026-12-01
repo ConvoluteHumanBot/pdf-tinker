@@ -36,8 +36,11 @@ jobs:
           git checkout -q --detach FETCH_HEAD
           git log -1 --format='Checked out %H'
       - uses: dtolnay/rust-toolchain@stable
+      # SoftHSM2 enables the PKCS#11 end-to-end test (skipped when absent).
+      - run: sudo apt-get install -y --no-install-recommends softhsm2
       - run: cargo test --all-targets
-      - run: cargo test --doc
+      - run: cargo test --all-targets --all-features
+      - run: cargo test --doc --all-features
       - run: cargo test --no-default-features
 
   msrv:
@@ -55,7 +58,7 @@ jobs:
           git -c http.extraHeader="Authorization: basic $auth" fetch -q --depth=1 origin "${{ github.sha }}"
           git checkout -q --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@1.85
-      - run: cargo build --lib
+      - run: cargo build --lib --all-features
 
   lint:
     name: Format and Clippy
@@ -76,8 +79,9 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --no-default-features --all-targets -- -D warnings
-      - run: cargo doc --no-deps
+      - run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
 

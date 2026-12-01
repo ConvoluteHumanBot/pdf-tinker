@@ -22,18 +22,66 @@ unsafe_code = "forbid"
 default = ["text", "sign"]
 # Text extraction strategy (content-stream interpreter + font decoding + layout).
 text = []
-# Signing strategy (incremental signatures, signature reading). The
-# cryptographic backend (CMS/PAdES) will be a separate, optional feature.
+# Signing strategy (incremental signatures, signature reading).
 sign = []
+# Cryptographic backend for signing: CMS/PAdES signatures, verification,
+# timestamps, LTV. Pure Rust (RustCrypto), no C toolchain needed.
+pades = [
+    "sign",
+    "dep:cmpv2",
+    "dep:cms",
+    "dep:const-oid",
+    "dep:der",
+    "dep:ecdsa",
+    "dep:p256",
+    "dep:p384",
+    "dep:pkcs8",
+    "dep:rsa",
+    "dep:sha1",
+    "dep:sha2",
+    "dep:signature",
+    "dep:spki",
+    "dep:x509-cert",
+    "dep:x509-tsp",
+]
+# PKCS#11 tokens (HSMs, smart cards) as signing keys. Loads the vendor module
+# at runtime; no C toolchain needed.
+pkcs11 = ["pades", "dep:cryptoki"]
 
 [dependencies]
 # The PDF core is intentionally dependency-free. External crates are reserved
-# for specialised domains (e.g. cryptography for encryption and signatures).
+# for specialised domains: the optional cryptographic backend below (pure-Rust
+# RustCrypto crates, enabled by the `pades` feature) and PKCS#11 (`pkcs11`).
+cmpv2 = { version = "0.2", optional = true }
+cryptoki = { version = "0.10", optional = true }
+cms = { version = "0.2.3", optional = true }
+const-oid = { version = "0.9", optional = true, features = ["db"] }
+der = { version = "0.7", optional = true, features = ["alloc", "derive", "oid", "pem", "std"] }
+ecdsa = { version = "0.16", optional = true, features = ["der", "pkcs8", "signing", "verifying"] }
+p256 = { version = "0.13", optional = true, features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.13", optional = true, features = ["ecdsa", "pkcs8"] }
+pkcs8 = { version = "0.10", optional = true, features = ["pem", "std"] }
+rsa = { version = "0.9", optional = true, features = ["sha2"] }
+sha1 = { version = "0.10", optional = true, features = ["oid"] }
+sha2 = { version = "0.10", optional = true, features = ["oid"] }
+signature = { version = "2", optional = true }
+spki = { version = "0.7", optional = true }
+x509-cert = { version = "0.2.5", optional = true }
+x509-tsp = { version = "0.1", optional = true }
 
 [dev-dependencies]
 # Reference zlib implementation: used only by tests to produce compressed
 # fixtures and to differentially test our own inflate implementation.
 miniz_oxide = "0.8"
+# Test PKI for the `pades` tests (keys, certificates). Never shipped.
+const-oid = "0.9"
+der = { version = "0.7", features = ["alloc"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+rand_chacha = "0.3"
+rsa = { version = "0.9", features = ["sha2"] }
+spki = { version = "0.7", features = ["alloc"] }
+x509-cert = { version = "0.2.5", features = ["builder"] }
 
 # The integration suites exercise the text strategy; they are skipped when
 # building without it (e.g. `cargo test --no-default-features`).
@@ -68,6 +116,14 @@ required-features = ["text"]
 [[test]]
 name = "signing"
 required-features = ["sign", "text"]
+
+[[test]]
+name = "pades"
+required-features = ["pades", "text"]
+
+[[example]]
+name = "verify"
+required-features = ["pades"]
 
 [[example]]
 name = "extract"

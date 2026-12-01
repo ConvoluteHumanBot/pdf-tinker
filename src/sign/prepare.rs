@@ -3,7 +3,7 @@
 
 use super::date::pdf_date;
 use super::read;
-use super::{SignOptions, SignedData};
+use super::{SignOptions, SignedData, SubFilter, appearance};
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::geom::Rect;
@@ -114,9 +114,26 @@ pub fn prepare<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<Prepared
         .and_then(Object::as_reference)
         .ok_or(Error::InvalidInput("the catalog is not an indirect object"))?;
 
+    let is_timestamp = options.sub_filter == SubFilter::EtsiRfc3161;
+    if options.certification.is_some() {
+        if is_timestamp {
+            return Err(Error::InvalidInput("a document timestamp cannot certify a document"));
+        }
+        if read::signatures(doc)?.iter().any(|s| s.signed) {
+            return Err(Error::InvalidInput(
+                "a certification signature must be the first signature",
+            ));
+        }
+    }
+
     let sig_id = update.allocate();
     let rect = options.rect.unwrap_or_default();
-    let appearance = update.add(appearance(rect));
+    let time = options.signing_time.unwrap_or_else(std::time::SystemTime::now);
+    let appearance_stream = match (&options.appearance, options.rect) {
+        (Some(look), Some(r)) if !is_timestamp => appearance::build(&mut update, r, look, default_lines(options, time)),
+        _ => empty_appearance(rect),
+    };
+    let appearance = update.add(appearance_stream);
     let field_id = update.add(Object::Dictionary(field_dict(
         &field_name,
         sig_id,
@@ -125,9 +142,23 @@ pub fn prepare<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<Prepared
         appearance,
     )));
     add_to_page(doc, &mut update, &page, page_id, field_id);
-    add_to_acroform(doc, &mut update, root_id, field_id)?;
 
-    let (body, contents_at, byte_range_at) = signature_body(options);
+    let mut catalog = doc.catalog()?;
+    let mut catalog_changed = add_to_acroform(doc, &mut update, &mut catalog, field_id);
+    if options.certification.is_some() {
+        let mut perms = match catalog.get("Perms") {
+            Some(p) => doc.resolve_dict(p).unwrap_or_default(),
+            None => Dict::new(),
+        };
+        perms.insert(key("DocMDP"), Object::Reference(sig_id));
+        catalog.insert(key("Perms"), Object::Dictionary(perms));
+        catalog_changed = true;
+    }
+    if catalog_changed {
+        update.set(root_id, Object::Dictionary(catalog));
+    }
+
+    let (body, contents_at, byte_range_at) = signature_body(options, time);
     update.set_raw(sig_id, body);
     let written = update.write_with_offsets()?;
     let mut bytes = written.bytes;
@@ -167,9 +198,38 @@ fn rect_array(r: Rect) -> Object<'static> {
     ])
 }
 
+/// Lines of the automatic visible appearance.
+fn default_lines(options: &SignOptions, time: std::time::SystemTime) -> Vec<String> {
+    let mut lines = Vec::new();
+    match &options.signer_name {
+        Some(n) => lines.push(format!("Digitally signed by {n}")),
+        None => lines.push("Digitally signed".to_owned()),
+    }
+    // "D:YYYYMMDDHHmmSSZ" -> "YYYY-MM-DD HH:mm:SS UTC".
+    let d = pdf_date(time);
+    if d.len() >= 16 {
+        lines.push(format!(
+            "Date: {}-{}-{} {}:{}:{} UTC",
+            &d[2..6],
+            &d[6..8],
+            &d[8..10],
+            &d[10..12],
+            &d[12..14],
+            &d[14..16]
+        ));
+    }
+    if let Some(r) = &options.reason {
+        lines.push(format!("Reason: {r}"));
+    }
+    if let Some(l) = &options.location {
+        lines.push(format!("Location: {l}"));
+    }
+    lines
+}
+
 /// An empty appearance stream (required by PDF/A and some viewers, even for
-/// invisible signatures). Visible appearances are future work.
-fn appearance(rect: Rect) -> Object<'static> {
+/// invisible signatures).
+fn empty_appearance(rect: Rect) -> Object<'static> {
     let mut dict = Dict::new();
     dict.insert(key("Type"), name("XObject"));
     dict.insert(key("Subtype"), name("Form"));
@@ -225,32 +285,31 @@ fn add_to_page<'a>(
 }
 
 /// Registers the field in the AcroForm (creating it if needed) and sets
-/// `/SigFlags`.
+/// `/SigFlags`. Returns `true` if `catalog` was modified (the caller then
+/// writes it).
 fn add_to_acroform<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
-    root_id: ObjId,
+    catalog: &mut Dict<'a>,
     field: ObjId,
-) -> Result<()> {
-    let mut catalog = doc.catalog()?;
+) -> bool {
     match catalog.get("AcroForm").cloned() {
         Some(Object::Reference(form_id)) => {
             if let Ok(mut form) = doc.resolve_dict(&Object::Reference(form_id)) {
                 register(doc, update, &mut form, field);
                 update.set(form_id, Object::Dictionary(form));
-                return Ok(());
+                return false;
             }
-            // Dangling reference: replace it with a new AcroForm below.
-            new_acroform(update, &mut catalog, field);
+            // Dangling reference: replace it with a new AcroForm.
+            new_acroform(update, catalog, field);
         }
         Some(Object::Dictionary(mut form)) => {
             register(doc, update, &mut form, field);
             catalog.insert(key("AcroForm"), Object::Dictionary(form));
         }
-        _ => new_acroform(update, &mut catalog, field),
+        _ => new_acroform(update, catalog, field),
     }
-    update.set(root_id, Object::Dictionary(catalog));
-    Ok(())
+    true
 }
 
 fn new_acroform<'a>(update: &mut IncrementalUpdate<'_, 'a>, catalog: &mut Dict<'a>, field: ObjId) {
@@ -286,9 +345,14 @@ fn register<'a>(doc: &Document<'a>, update: &mut IncrementalUpdate<'_, 'a>, form
 /// Serializes the signature dictionary with fixed-size placeholders.
 /// Returns the body and the offsets (within it) of the `/Contents` `<` and
 /// of the byte range field.
-fn signature_body(options: &SignOptions) -> (Vec<u8>, usize, usize) {
+fn signature_body(options: &SignOptions, time: std::time::SystemTime) -> (Vec<u8>, usize, usize) {
+    let is_timestamp = options.sub_filter == SubFilter::EtsiRfc3161;
     let mut b = Vec::with_capacity(2 * options.reserved_size + 512);
-    b.extend_from_slice(b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter ");
+    b.extend_from_slice(if is_timestamp {
+        b"<< /Type /DocTimeStamp /Filter /Adobe.PPKLite /SubFilter "
+    } else {
+        b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter "
+    });
     write_object(&mut b, &name(options.sub_filter.name()));
     b.extend_from_slice(b" /ByteRange [0 ");
     let byte_range_at = b.len();
@@ -298,7 +362,20 @@ fn signature_body(options: &SignOptions) -> (Vec<u8>, usize, usize) {
     b.push(b'<');
     b.extend(std::iter::repeat_n(b'0', 2 * options.reserved_size));
     b.push(b'>');
-    let time = options.signing_time.unwrap_or_else(std::time::SystemTime::now);
+    if is_timestamp {
+        // Document timestamps carry no signer metadata.
+        b.extend_from_slice(b" >>");
+        return (b, contents_at, byte_range_at);
+    }
+    if let Some(p) = options.certification {
+        b.extend_from_slice(
+            format!(
+                " /Reference [<< /Type /SigRef /TransformMethod /DocMDP /TransformParams << /Type /TransformParams /P {} /V /1.2 >> >>]",
+                p.level()
+            )
+            .as_bytes(),
+        );
+    }
     let entries = [
         ("M", Some(pdf_date(time))),
         ("Name", options.signer_name.clone()),

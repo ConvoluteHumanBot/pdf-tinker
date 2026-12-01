@@ -38,5 +38,6 @@ jobs:
           git log -1 --format='Checked out %H'
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all-targets
+      - run: cargo test --all-targets --features pades
       - run: cargo test --doc
       - run: cargo test --no-default-features

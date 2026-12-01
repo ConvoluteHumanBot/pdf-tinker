@@ -20,12 +20,16 @@
 //! design). [`Document::signatures`](crate::Document::signatures) lists
 //! existing signatures and checks what they cover.
 
+mod appearance;
 mod date;
+#[cfg(feature = "pades")]
+pub mod pades;
 mod prepare;
 mod read;
 
 use std::time::SystemTime;
 
+pub use appearance::{Appearance, JpegImage};
 pub use prepare::{PreparedSignature, prepare};
 pub use read::{Coverage, SignatureInfo};
 
@@ -99,6 +103,9 @@ pub enum SubFilter {
     AdbePkcs7Detached,
     /// `ETSI.CAdES.detached`: CAdES signature, used by PAdES (ETSI EN 319 142).
     EtsiCadesDetached,
+    /// `ETSI.RFC3161`: a document timestamp (`/DocTimeStamp`), whose value
+    /// is an RFC 3161 timestamp token over the document.
+    EtsiRfc3161,
 }
 
 impl SubFilter {
@@ -106,6 +113,30 @@ impl SubFilter {
         match self {
             SubFilter::AdbePkcs7Detached => "adbe.pkcs7.detached",
             SubFilter::EtsiCadesDetached => "ETSI.CAdES.detached",
+            SubFilter::EtsiRfc3161 => "ETSI.RFC3161",
+        }
+    }
+}
+
+/// Changes allowed after a certification signature (DocMDP, ISO 32000-1
+/// 12.8.2.2). A certification signature must be the first signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DocMdpPermissions {
+    /// No changes at all (P = 1).
+    NoChanges,
+    /// Filling in forms, instantiating page templates and signing (P = 2).
+    FillFormsAndSign,
+    /// As above, plus annotations (P = 3).
+    FillFormsSignAndAnnotate,
+}
+
+impl DocMdpPermissions {
+    pub(crate) fn level(self) -> u8 {
+        match self {
+            DocMdpPermissions::NoChanges => 1,
+            DocMdpPermissions::FillFormsAndSign => 2,
+            DocMdpPermissions::FillFormsSignAndAnnotate => 3,
         }
     }
 }
@@ -141,6 +172,12 @@ pub struct SignOptions {
     pub contact_info: Option<String>,
     /// `/M`: signing time. Default: now.
     pub signing_time: Option<SystemTime>,
+    /// Visible appearance (used when [`SignOptions::rect`] is set).
+    /// Default: `None` (empty appearance).
+    pub appearance: Option<Appearance>,
+    /// Makes this a certification signature with the given permissions.
+    /// Default: `None` (approval signature).
+    pub certification: Option<DocMdpPermissions>,
 }
 
 impl Default for SignOptions {
@@ -156,6 +193,8 @@ impl Default for SignOptions {
             location: None,
             contact_info: None,
             signing_time: None,
+            appearance: None,
+            certification: None,
         }
     }
 }
@@ -218,6 +257,18 @@ impl SignOptions {
     /// Sets [`SignOptions::signing_time`].
     pub fn with_signing_time(mut self, time: SystemTime) -> Self {
         self.signing_time = Some(time);
+        self
+    }
+
+    /// Sets [`SignOptions::appearance`].
+    pub fn with_appearance(mut self, appearance: Appearance) -> Self {
+        self.appearance = Some(appearance);
+        self
+    }
+
+    /// Sets [`SignOptions::certification`].
+    pub fn with_certification(mut self, permissions: DocMdpPermissions) -> Self {
+        self.certification = Some(permissions);
         self
     }
 }

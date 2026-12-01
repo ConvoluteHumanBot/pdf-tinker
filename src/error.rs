@@ -62,6 +62,9 @@ pub enum Error {
     /// (e.g. a damaged document cannot be updated incrementally, or a
     /// signature does not fit its reserved space).
     InvalidInput(&'static str),
+    /// A cryptographic operation failed (key or certificate parsing,
+    /// signing, timestamping...).
+    Crypto(String),
 }
 
 impl fmt::Display for Error {
@@ -86,6 +89,7 @@ impl fmt::Display for Error {
             }
             Error::LimitExceeded(what) => write!(f, "safety limit exceeded: {what}"),
             Error::InvalidInput(what) => write!(f, "invalid input: {what}"),
+            Error::Crypto(what) => write!(f, "cryptographic error: {what}"),
         }
     }
 }

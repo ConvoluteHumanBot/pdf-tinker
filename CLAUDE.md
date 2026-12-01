@@ -28,13 +28,14 @@ cargo run --release --example inspect -- file.pdf    # structure only, prints no
 
 Benchmark: it lives in the separate repository `../pdf-tinker-bench` (run `./setup.sh` once, then `./run.sh`, under Linux/WSL). It compares pdfrs with OpenPDF (built from `../openPDF`), MuPDF (PyMuPDF) and pypdf. **Never copy code or techniques from those libraries.** They are only called through their public APIs, for measurement. Re-run the benchmark after performance-relevant changes, and compare against previous `results/*.json` from the same machine. Only the summary table belongs in this repository (README "Performance" section).
 
-**Windows caveat:** on the main development machine, Smart App Control blocks locally built test executables (`os error 4551`). Build, clippy and doc work on Windows, but **tests must run in WSL**:
+**Windows caveat:** on the main development machine, Smart App Control blocks locally built executables (`os error 4551`): test binaries, and the build scripts and proc macros pulled in by the `pades` dependencies. Without `pades`, build, clippy and doc work on Windows. **Tests, and everything with `pades`/`pkcs11`, run in WSL**:
 
 ```sh
-wsl.exe -d Ubuntu-26.04 --cd <repo> -- bash scripts/wsl-test.sh test [--test text_extraction]
+wsl.exe -d Ubuntu-26.04 --cd <repo> -- bash scripts/wsl-test.sh test --all-features [--test pades]
+wsl.exe -d Ubuntu-26.04 --cd <repo> -- bash scripts/wsl-test.sh clippy --all-targets --all-features -- -D warnings
 ```
 
-The script uses a user-level rustup in WSL with the musl target linked by `rust-lld`, so it needs no sudo and no C toolchain. Build output goes to `~/pdfrs-target`. Do not suggest turning Smart App Control off: that cannot be undone without reinstalling Windows.
+WSL has `build-essential` (installed by the maintainer on 2026-12-01), so the script builds natively for glibc. The musl/rust-lld fallback only remains for machines without a C toolchain. Build output goes to `~/pdfrs-target`. Do not suggest turning Smart App Control off: that cannot be undone without reinstalling Windows. SoftHSM2 is not installed locally, so the PKCS#11 end-to-end test skips; CI installs it.
 
 ## Architecture
 
@@ -63,8 +64,14 @@ src/
 ├── write/            serialize.rs (Object -> bytes); IncrementalUpdate: append objects + xref section
 │                     (table or stream, matching the newest section) + trailer with /Prev
 └── sign/             (feature `sign`) prepare.rs: field/widget/Sig dict with /Contents placeholder and
-                      /ByteRange; Signer trait + sign(); read.rs: Document::signatures (field tree,
+                      /ByteRange, certification (DocMDP), DocTimeStamp; appearance.rs: visible appearance
+                      (text + JPEG); Signer trait + sign(); read.rs: Document::signatures (field tree,
                       coverage); date.rs: PDF dates without external crates
+    └── pades/        (feature `pades`) keys.rs: DigestAlgorithm, RawSigner, PrivateKey (PKCS#8),
+                      Certificate (wrappers: RustCrypto types never in the public API); cms.rs: SignedData
+                      builder + CmsSigner (PAdES/PKCS#7); timestamp.rs: TimestampClient, token fetch/check,
+                      LocalTimestampAuthority, timestamp_document; verify.rs: verification; ltv.rs: DSS/VRI;
+                      pkcs11.rs (feature `pkcs11`): Pkcs11Signer via cryptoki
 ```
 
 Key flows:
@@ -144,7 +151,16 @@ Next (see the README roadmap):
   - **Repaired documents are refused.**
   - **Only these objects are touched:** the target page (or its `/Annots` array), the AcroForm (or its `/Fields` array) and the catalog (only when the AcroForm is created or direct).
   - **Checked on the corpus** (`corpus_documents_can_be_signed`: signs every document and checks parse, original-bytes prefix, whole-file coverage and unchanged text) and against MuPDF and pypdf (all corpus documents open without repair or warnings).
-- [ ] Signing next steps (**the maintainer decides the order and scope**): CMS/PAdES backend (external crypto crates need approval), verification, visible appearances, DocMDP/certification, LTV/DSS, timestamps
+- [x] Signing backend (feature `pades`, approved 2026-12-01): RustCrypto pure-Rust crates, chosen because the machine has no usable C toolchain for ring/aws-lc/openssl and for safety. These are the stable generation (`cms` 0.2, `der` 0.7, `x509-cert` 0.2, `rsa` 0.9, `p256`/`p384` 0.13, `sha2` 0.10); migrate when `cms` 0.3 is final.
+  - **Signing:** PAdES B-B/B-T/B-LT/B-LTA, PKCS#7.
+  - **Verification:** digest, signature and timestamps. Certificate trust is NOT checked yet.
+  - **Other features:** visible appearance, DocMDP certification, PKCS#11 (feature `pkcs11`, `cryptoki` 0.10).
+  - **Validation:**
+    - pyHanko (in `~/pdfrs-bench/venv`) validates all levels as intact, valid and trusted.
+    - On the corpus, pdfrs verification agrees with pyHanko on all real third-party signatures.
+    - Re-run the pyHanko check with `PDFRS_PADES_OUT=<dir> cargo test --features pades --test pades write_samples`, then validate `<dir>/*.pdf` with `root.pem` as the trust root.
+- [ ] Signing efficiency (next, maintainer's request): establish a baseline benchmark first, then optimise.
+- [ ] Later: certificate trust validation (chains, OCSP/CRL checking), FieldMDP, RSASSA-PSS, PKCS#12.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 

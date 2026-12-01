@@ -39,6 +39,11 @@ fn exercise(data: &[u8]) {
             let reread = Document::parse(&signed).expect("signed output parses");
             let _ = reread.signatures();
         }
+        #[cfg(feature = "pades")]
+        {
+            // Verification must cope with any (corrupted) signature value.
+            let _ = doc.verify_signatures();
+        }
         if let Ok(n) = doc.page_count() {
             for i in 0..n.min(4) {
                 if let Ok(page) = doc.page(i) {

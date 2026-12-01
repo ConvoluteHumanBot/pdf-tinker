@@ -12,7 +12,7 @@ Most PDF libraries load the whole document into an object tree before doing anyt
 |---|---|---|
 | Text extraction *(stable)* | page tree, content streams, fonts, form XObjects | images, form fields, annotations, a full object tree |
 | Text location / search *(stable)* | same as text extraction, plus glyph geometry | anything else |
-| Signing in append mode *(groundwork done)* | trailer, catalog, AcroForm, target page | page contents, a full object tree |
+| Signing in append mode, PAdES B-B to B-LTA *(available)* | trailer, catalog, AcroForm, target page | page contents, a full object tree |
 | Editing *(planned)* | everything: a full, owned object model | n/a |
 
 Design principles:
@@ -49,19 +49,22 @@ for m in extractor.search("total amount", &SearchOptions::default().with_whole_w
 }
 ```
 
-Signing (groundwork: the cryptographic backend is plugged in through the `Signer` trait):
+Signing and verifying (feature `pades`):
 
 ```rust
-use pdfrs::sign::{self, SignOptions, SignedData};
+use pdfrs::sign::{SignOptions, pades};
 
-// Any backend producing e.g. a DER-encoded CMS SignedData over the signed bytes.
-let signer = |data: &SignedData<'_>| -> pdfrs::Result<Vec<u8>> { my_cms_backend(data.ranges()) };
-let signed = sign::sign(&doc, &SignOptions::default().with_reason("Approval"), &signer)?;
+let key = pades::PrivateKey::from_pkcs8_pem(&std::fs::read_to_string("key.pem")?)?;
+let chain = pades::Certificate::from_pem(&std::fs::read_to_string("chain.pem")?)?;
+let signer = pades::CmsSigner::new(key, chain)?;          // PAdES B-B; .with_timestamp(tsa) for B-T
+let signed = pades::sign(&doc, &SignOptions::default().with_reason("Approval"), &signer)?;
 
-for s in pdfrs::Document::parse(&signed)?.signatures()? {
-    println!("{}: {:?}, covers {:?}", s.field_name, s.sub_filter, s.coverage);
+for (info, report) in pdfrs::Document::parse(&signed)?.verify_signatures()? {
+    println!("{}: intact = {}, covers {:?}", info.field_name, report.is_intact(), report.coverage);
 }
 ```
+
+Without `pades`, any backend can plug in through the `sign::Signer` trait (or `prepare` + `embed` for remote signing).
 
 From the command line:
 
@@ -70,7 +73,17 @@ cargo run --release --example extract -- file.pdf              # plain text
 cargo run --release --example extract -- file.pdf --spans      # text with positions
 cargo run --release --example extract -- file.pdf --stream-order
 cargo run --release --example prepare_signature -- in.pdf out.pdf   # empty signature field, for inspection
+cargo run --release --features pades --example verify -- file.pdf   # verify signatures
 ```
+
+### Cargo features
+
+| Feature | Default | Adds | Dependencies |
+|---|---|---|---|
+| `text` | ✅ | text extraction, location and search | none |
+| `sign` | ✅ | incremental signing structure, signature reading, appearances, certification | none |
+| `pades` | | CMS/PAdES signing, verification, RFC 3161 timestamps, LTV | pure-Rust RustCrypto crates |
+| `pkcs11` | | signing keys on HSMs and smart cards | `cryptoki` (loads the vendor module at runtime) |
 
 ## What works today
 
@@ -126,13 +139,23 @@ cargo run --release --example prepare_signature -- in.pdf out.pdf   # empty sign
 | Signature preparation: signature field + widget (invisible or with a rectangle), `/Sig` dictionary, `/Contents` placeholder, exact `/ByteRange`; `adbe.pkcs7.detached` or `ETSI.CAdES.detached` | ✅ |
 | Pluggable signing (`sign::Signer` trait, `sign::sign`, or `prepare` + `embed` in two steps for remote/HSM signing) | ✅ |
 | Reading signatures (`Document::signatures`): field tree, metadata, signature bytes, coverage (whole document / earlier revision / invalid byte range) | ✅ |
-| Producing the CMS/PAdES signature value (certificates, digests, timestamps) | ❌ needs a cryptographic backend: external crates, to be chosen |
-| Cryptographic verification of existing signatures | ❌ same backend |
-| Visible signature appearance (text/image) | ❌ an empty appearance stream is written |
-| Certification signatures (DocMDP), field locks, LTV (DSS/VRI), document timestamps | ❌ |
+| CMS/PAdES signatures (`pades`): PAdES baseline (`ETSI.CAdES.detached`, signing-certificate-v2) or classic `adbe.pkcs7.detached`; RSA (PKCS#1 v1.5), ECDSA P-256/P-384; SHA-256/384/512; PKCS#8 keys, PEM/DER certificates | ✅ |
+| PAdES levels: B-B, B-T (signature timestamp), B-LT (DSS with certificates, OCSP responses, CRLs, optional VRI), B-LTA (document timestamp) | ✅ |
+| RFC 3161 timestamps through a pluggable `TimestampClient` (any HTTP client), plus `LocalTimestampAuthority` for tests and internal TSAs | ✅ |
+| Verification (`Document::verify_signatures`): digest, signature value, signature and document timestamps, coverage | ✅ |
+| Certificate trust (chain building to trusted roots, revocation checking) | ❌ reported as "not checked" |
+| Visible appearance: generated or custom text lines, optional JPEG image | ✅ |
+| Certification signatures (DocMDP, permission levels 1–3) | ✅ |
+| PKCS#11 tokens (`pkcs11`): RSA and ECDSA keys on HSMs and smart cards | ✅ |
+| Field locks (FieldMDP), RSASSA-PSS, PKCS#12 key files, fetching OCSP/CRL from the network | ❌ |
 | Signing encrypted or repaired documents | ❌ rejected explicitly |
 
-Signed output was checked against external readers: on the real-world corpus, MuPDF opens every prepared document without repair or warnings, and pypdf reads it in strict mode without warnings.
+**External validation:**
+- **pyHanko 0.38**, trusting only the test root, reports pdfrs signatures at every PAdES level as intact, valid and trusted, with valid timestamps and a passing DocMDP check.
+- **On the real-world corpus,** pdfrs verification agrees with pyHanko on every third-party signature, including multi-revision documents.
+- **Structure:** MuPDF opens every prepared document without repair or warnings, and pypdf reads it in strict mode without warnings.
+
+RSA signing uses the `rsa` crate, which is not hardened against timing side channels (RUSTSEC-2023-0071). For keys on shared machines, prefer ECDSA keys or a PKCS#11 token.
 
 ## Stability
 
@@ -174,7 +197,7 @@ The next milestones, roughly in order:
 2. ~~**TrueType / CFF / Type 1 character tables.**~~ Done: fonts without `ToUnicode` (composite and simple) fall back to the embedded font program.
 3. ~~**Text location / search API.**~~ Done: `page_glyphs`, `search` / `search_page` with per-line rectangles. Text extraction and search are now **stable**; their refinements are listed under [Known limits](#known-limits-of-the-stable-components).
 4. **Encryption.** Standard security handler (RC4, AES-128/256) behind a `crypto` feature with external crypto crates.
-5. **Incremental signing.** *Groundwork done:* incremental writer, signature preparation with `/ByteRange` and placeholder, pluggable `Signer`, signature reading with coverage. *Next:* the cryptographic backend (CMS/PAdES through external crates, PKCS#11 for HSMs), visible appearances, certification and LTV.
+5. ~~**Incremental signing.**~~ Done: PAdES B-B to B-LTA, verification, timestamps, LTV, appearances, certification, PKCS#11. *Next:* efficiency of the signing path (benchmark baseline first), then certificate trust validation.
 6. **Editing.** An owned, mutable object model and a writer (full rewrite and incremental save).
 7. **Performance work.** Memory-mapped input, benchmarks, SIMD in hot loops if profiling justifies it, parallel page extraction.
 8. **Rendering** (long term). Another `ContentSink` on top of the same interpreter.
@@ -252,10 +275,10 @@ Breaking changes are guarded at three levels:
 
 ### Windows note
 
-If Smart App Control is enabled, Windows blocks locally built (unsigned) test binaries. `cargo build`, `clippy` and `doc` still work. To run the tests, use WSL: `scripts/wsl-test.sh` explains the one-time setup, which needs neither sudo nor a C toolchain.
+If Smart App Control is enabled, Windows blocks locally built (unsigned) executables: test binaries, and the build scripts of the `pades` dependencies. Without `pades`, `cargo build`, `clippy` and `doc` still work on Windows. For the tests, and for anything with `pades`, use WSL (`scripts/wsl-test.sh` explains the setup; with `build-essential` installed it builds natively):
 
 ```sh
-wsl bash scripts/wsl-test.sh test
+wsl bash scripts/wsl-test.sh test --all-features
 ```
 
 ## License
