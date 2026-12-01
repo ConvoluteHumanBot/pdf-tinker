@@ -259,6 +259,90 @@ pub fn append_update(base: &[u8], objects: &[(u32, Vec<u8>)], root: u32) -> Vec<
     out
 }
 
+/// A minimal TrueType font (sfnt) whose only table is a Windows Unicode
+/// cmap (format 4) mapping each `(char, glyph id)` pair.
+pub fn truetype_with_cmap(pairs: &[(char, u16)]) -> Vec<u8> {
+    let pairs: Vec<(u16, u16)> = pairs.iter().map(|&(c, g)| (c as u16, g)).collect();
+    sfnt(&[(b"cmap", cmap_table(3, 1, &pairs))])
+}
+
+/// A `post` table (version 2.0) naming glyphs 0.. by custom names.
+pub fn post_table(names: &[Option<&str>]) -> Vec<u8> {
+    let mut t = 0x0002_0000u32.to_be_bytes().to_vec();
+    t.extend_from_slice(&[0; 28]);
+    t.extend_from_slice(&(names.len() as u16).to_be_bytes());
+    let mut custom = Vec::new();
+    for n in names {
+        let idx = match n {
+            None => 0u16,
+            Some(name) => {
+                custom.push(*name);
+                257 + custom.len() as u16
+            }
+        };
+        t.extend_from_slice(&idx.to_be_bytes());
+    }
+    for name in custom {
+        t.push(name.len() as u8);
+        t.extend_from_slice(name.as_bytes());
+    }
+    t
+}
+
+/// A cmap table with one format-4 subtable for (platform, encoding).
+pub fn cmap_table(platform: u16, encoding: u16, pairs: &[(u16, u16)]) -> Vec<u8> {
+    let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
+    let mut segs: Vec<(u16, u16)> = pairs.to_vec();
+    segs.sort();
+    segs.push((0xFFFF, 0));
+    let mut sub = Vec::new();
+    be16(&mut sub, 4);
+    be16(&mut sub, 0);
+    be16(&mut sub, 0);
+    be16(&mut sub, segs.len() as u16 * 2);
+    sub.extend_from_slice(&[0; 6]);
+    for &(c, _) in &segs {
+        be16(&mut sub, c);
+    }
+    be16(&mut sub, 0);
+    for &(c, _) in &segs {
+        be16(&mut sub, c);
+    }
+    for &(c, g) in &segs {
+        be16(&mut sub, if c == 0xFFFF { 1 } else { g.wrapping_sub(c) });
+    }
+    for _ in &segs {
+        be16(&mut sub, 0);
+    }
+    let mut cmap = Vec::new();
+    for v in [0u16, 1, platform, encoding] {
+        be16(&mut cmap, v);
+    }
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&sub);
+    cmap
+}
+
+/// Assembles an sfnt file from `(tag, table)` pairs.
+pub fn sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut out = 0x0001_0000u32.to_be_bytes().to_vec();
+    out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+    out.extend_from_slice(&[0; 6]);
+    let mut body = Vec::new();
+    for (tag, data) in tables {
+        out.extend_from_slice(*tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&((12 + 16 * tables.len() + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        body.extend_from_slice(data);
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+    }
+    out.extend_from_slice(&body);
+    out
+}
+
 pub const HELVETICA: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
 
 /// Builder pre-populated with a catalog, a page tree and one page per

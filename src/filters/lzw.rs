@@ -1,4 +1,4 @@
-﻿//! LZWDecode (ISO 32000-1, 7.4.4).
+//! LZWDecode (ISO 32000-1, 7.4.4).
 
 use crate::error::{Error, Result};
 

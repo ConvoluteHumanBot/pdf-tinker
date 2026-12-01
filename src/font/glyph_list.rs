@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// Names for U+0020..=U+007E, in order.
-const ASCII_NAMES: [&str; 95] = [
+pub(crate) const ASCII_NAMES: [&str; 95] = [
     "space",
     "exclam",
     "quotedbl",

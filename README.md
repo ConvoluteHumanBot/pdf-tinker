@@ -89,7 +89,9 @@ cargo run --release --example extract -- file.pdf --stream-order
 | Invisible text (OCR layers): included or excluded by option | ✅ |
 | Positioned spans with bounding boxes | ✅ |
 | Form fields (AcroForm) and annotations | 🚫 out of scope by design: extraction reads only the page content |
-| CID fonts with Identity encoding and **no** `ToUnicode` | ❌ needs the embedded font's character table |
+| CID fonts with **no** `ToUnicode`: text recovered from the embedded font program (TrueType/OpenType `cmap` and `post` tables, CFF charset), honouring `CIDToGIDMap` | ✅ |
+| Simple fonts with **no** `ToUnicode`: built-in encodings of embedded Type 1 / CFF programs, symbolic TrueType via the symbol `cmap` + glyph names, unknown `/Differences` names resolved through the font | ✅ |
+| Fonts subset so heavily that no character tables remain | ⚠️ unrecoverable: no text is output rather than guessed glyph numbers |
 | Vertical writing (CJK) | ⚠️ treated as horizontal |
 | Predefined CJK CMaps (other than UCS2/UTF16) | ⚠️ code lengths approximated |
 
@@ -97,8 +99,8 @@ cargo run --release --example extract -- file.pdf --stream-order
 
 The next milestones, roughly in order:
 
-1. **Real-world validation.** Fill `tests/corpus/` with PDFs from many producers (Word, LaTeX, browsers, scanners with OCR, Acrobat) and refine the layout heuristics against them.
-2. **TrueType / CFF character tables.** Recover text from Identity-encoded CID fonts that have no `ToUnicode` map.
+1. **Real-world validation.** Fill `tests/corpus/` with PDFs from many producers (Word, LaTeX, browsers, scanners with OCR, Acrobat) and refine the layout heuristics against them. *(Started: the first 14 documents agree with at least one reference library on every page-content character.)*
+2. ~~**TrueType / CFF / Type 1 character tables.**~~ Done: fonts without `ToUnicode` (composite and simple) fall back to the embedded font program.
 3. **Text location / search API.** Glyph-level positions, search with match bounding boxes.
 4. **Encryption.** Standard security handler (RC4, AES-128/256) behind a `crypto` feature with external crypto crates.
 5. **Incremental signing.** A strategy that reads only the AcroForm, appends the signature field and a new xref section, and hashes the `/ByteRange` straight from the input buffer (CMS/PAdES through external crates, PKCS#11 for HSMs).

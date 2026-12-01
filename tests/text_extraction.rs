@@ -253,6 +253,296 @@ fn cid_widths_affect_positions() {
     assert!((width - 9.0).abs() < 1e-6, "width {width}");
 }
 
+/// Builds a page whose `/F1` is a Type0 Identity-H font over a CIDFont with
+/// the given extra entries, a font descriptor pointing to `program` under
+/// `program_key` (with `program_dict` entries), and an optional ToUnicode.
+fn type0_with_program(
+    content: &[u8],
+    cid_font_extra: &str,
+    program_key: &str,
+    program_dict: &str,
+    program: &[u8],
+    to_unicode: Option<&str>,
+) -> Vec<u8> {
+    let mut b = PdfBuilder::new();
+    let catalog = b.reserve();
+    let tree = b.reserve();
+    let file = b.add_flate_stream(program_dict, program);
+    let descriptor = b.add(&format!(
+        "<< /Type /FontDescriptor /FontName /ABCDEF+Embedded /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /{program_key} {file} 0 R >>"
+    ));
+    let cid_font = b.add(&format!(
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Embedded /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {descriptor} 0 R /DW 500 {cid_font_extra} >>"
+    ));
+    let to_unicode = match to_unicode {
+        Some(cmap) => format!("/ToUnicode {} 0 R", b.add_stream("", cmap.as_bytes())),
+        None => String::new(),
+    };
+    let font = b.add(&format!(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Embedded /Encoding /Identity-H /DescendantFonts [{cid_font} 0 R] {to_unicode} >>"
+    ));
+    let content = b.add_stream("", content);
+    let page = b.add(&format!(
+        "<< /Type /Page /Parent {tree} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {content} 0 R >>"
+    ));
+    b.set(catalog, &format!("<< /Type /Catalog /Pages {tree} 0 R >>"));
+    b.set(tree, &format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
+    b.root(catalog);
+    b.build()
+}
+
+#[test]
+fn embedded_truetype_cmap_recovers_text_without_to_unicode() {
+    // Glyph ids 1..=3 are H, i, ! in the embedded font; CIDToGIDMap is Identity.
+    let program = truetype_with_cmap(&[('H', 1), ('i', 2), ('!', 3)]);
+    let pdf = type0_with_program(
+        b"BT /F1 12 Tf 72 720 Td <000100020003> Tj ET",
+        "/CIDToGIDMap /Identity",
+        "FontFile2",
+        "",
+        &program,
+        None,
+    );
+    assert_eq!(extract(&pdf), "Hi!");
+}
+
+#[test]
+fn cid_to_gid_map_stream_is_honoured() {
+    // CID 1 -> GID 7 ('O'), CID 2 -> GID 9 ('k').
+    let program = truetype_with_cmap(&[('O', 7), ('k', 9)]);
+    let map: Vec<u8> = [0u16, 7, 9].iter().flat_map(|g| g.to_be_bytes()).collect();
+    // The map stream is added afterwards (object 50) by an incremental update.
+    let map_id = 50;
+    let pdf_without_map = type0_with_program(
+        b"BT /F1 12 Tf 72 720 Td <00010002> Tj ET",
+        &format!("/CIDToGIDMap {map_id} 0 R"),
+        "FontFile2",
+        "",
+        &program,
+        None,
+    );
+    // Splice the map object into the document as an incremental update.
+    let mut body = format!("<< /Length {} >>\nstream\n", map.len()).into_bytes();
+    body.extend_from_slice(&map);
+    body.extend_from_slice(b"\nendstream");
+    let pdf = append_update(&pdf_without_map, &[(map_id, body)], 1);
+    assert_eq!(extract(&pdf), "Ok");
+}
+
+#[test]
+fn opentype_program_in_fontfile3() {
+    let program = truetype_with_cmap(&[('O', 1), ('T', 2)]);
+    let pdf = type0_with_program(
+        b"BT /F1 12 Tf 72 720 Td <00010002> Tj ET",
+        "",
+        "FontFile3",
+        "/Subtype /OpenType",
+        &program,
+        None,
+    );
+    assert_eq!(extract(&pdf), "OT");
+}
+
+#[test]
+fn to_unicode_takes_precedence_over_the_font_program() {
+    let program = truetype_with_cmap(&[('X', 1)]);
+    let cmap = "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <0059> endbfchar";
+    let pdf = type0_with_program(
+        b"BT /F1 12 Tf 72 720 Td <0001> Tj ET",
+        "",
+        "FontFile2",
+        "",
+        &program,
+        Some(cmap),
+    );
+    assert_eq!(extract(&pdf), "Y");
+}
+
+#[test]
+fn stripped_font_program_yields_no_text() {
+    // Like aggressively subset fonts: glyph data but no cmap/post table.
+    // Nothing can be recovered, and nothing must be invented.
+    let program = sfnt(&[(b"glyf", vec![0; 16]), (b"head", vec![0; 54])]);
+    let pdf = type0_with_program(
+        b"BT /F1 12 Tf 72 720 Td <00010002> Tj ET",
+        "",
+        "FontFile2",
+        "",
+        &program,
+        None,
+    );
+    assert_eq!(extract(&pdf), "");
+}
+
+/// A page whose `/F1` is a simple font (`font_entries` go in the font
+/// dictionary) with a descriptor holding `program` under `program_key`.
+fn simple_with_program(
+    font_entries: &str,
+    flags: i64,
+    program_key: &str,
+    program_dict: &str,
+    program: &[u8],
+    content: &[u8],
+) -> Vec<u8> {
+    let mut b = PdfBuilder::new();
+    let catalog = b.reserve();
+    let tree = b.reserve();
+    let file = b.add_stream(program_dict, program);
+    let descriptor = b.add(&format!(
+        "<< /Type /FontDescriptor /FontName /ABCDEF+Embedded /Flags {flags} /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /{program_key} {file} 0 R >>"
+    ));
+    let font = b.add(&format!(
+        "<< /Type /Font /BaseFont /ABCDEF+Embedded /FirstChar 0 /LastChar 255 /Widths [{}] /FontDescriptor {descriptor} 0 R {font_entries} >>",
+        vec!["500"; 256].join(" ")
+    ));
+    let content = b.add_stream("", content);
+    let page = b.add(&format!(
+        "<< /Type /Page /Parent {tree} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {content} 0 R >>"
+    ));
+    b.set(catalog, &format!("<< /Type /Catalog /Pages {tree} 0 R >>"));
+    b.set(tree, &format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
+    b.root(catalog);
+    b.build()
+}
+
+const TYPE1_PROGRAM: &[u8] = b"%!PS-AdobeFont-1.0: Embedded 001.000
+/FontName /Embedded def
+/Encoding 256 array
+0 1 255 {1 index exch /.notdef put} for
+dup 11 /alpha put
+dup 97 /eacute put
+readonly def
+currentdict end
+currentfile eexec
+";
+
+#[test]
+fn type1_builtin_encoding_without_pdf_encoding() {
+    let program_dict = format!("/Length1 {} /Length2 0 /Length3 0", TYPE1_PROGRAM.len());
+    let pdf = simple_with_program(
+        "/Subtype /Type1",
+        32,
+        "FontFile",
+        &program_dict,
+        TYPE1_PROGRAM,
+        b"BT /F1 12 Tf 72 720 Td (\\013a) Tj ET",
+    );
+    // Without the program: Standard encoding would give "?a" (code 11 undefined).
+    assert_eq!(extract(&pdf), "αé");
+}
+
+#[test]
+fn explicit_base_encoding_beats_builtin_encoding() {
+    let program_dict = format!("/Length1 {}", TYPE1_PROGRAM.len());
+    let pdf = simple_with_program(
+        "/Subtype /Type1 /Encoding /WinAnsiEncoding",
+        32,
+        "FontFile",
+        &program_dict,
+        TYPE1_PROGRAM,
+        b"BT /F1 12 Tf 72 720 Td (a\\013) Tj ET",
+    );
+    // 'a' stays 'a' (explicit WinAnsi, not the built-in "eacute"). With an
+    // explicit base encoding and no unresolved /Differences names the
+    // program is not even decoded, so undefined code 11 stays empty.
+    assert_eq!(extract(&pdf), "a");
+}
+
+#[test]
+fn explicit_base_with_differences_fills_gaps_from_the_program() {
+    // An unresolvable /Differences name triggers the program; the program
+    // then also fills codes the explicit encoding leaves undefined.
+    let program_dict = format!("/Length1 {}", TYPE1_PROGRAM.len());
+    let pdf = simple_with_program(
+        "/Subtype /Type1 /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [98 /g99] >>",
+        32,
+        "FontFile",
+        &program_dict,
+        TYPE1_PROGRAM,
+        b"BT /F1 12 Tf 72 720 Td (a\\013) Tj ET",
+    );
+    assert_eq!(extract(&pdf), "aα");
+}
+
+#[test]
+fn symbolic_truetype_uses_symbol_cmap_and_post_names() {
+    // Code 0x41 -> 0xF041 -> gid 5 -> post name "Omega".
+    let program = sfnt(&[
+        (b"cmap", cmap_table(3, 0, &[(0xF041, 5)])),
+        (b"post", post_table(&[None, None, None, None, None, Some("Omega")])),
+    ]);
+    let pdf = simple_with_program(
+        "/Subtype /TrueType",
+        4,
+        "FontFile2",
+        "",
+        &program,
+        b"BT /F1 12 Tf 72 720 Td (A) Tj ET",
+    );
+    assert_eq!(extract(&pdf), "Ω");
+}
+
+#[test]
+fn nonsymbolic_truetype_keeps_the_pdf_encoding() {
+    let program = sfnt(&[
+        (b"cmap", cmap_table(3, 0, &[(0xF041, 5)])),
+        (b"post", post_table(&[None, None, None, None, None, Some("Omega")])),
+    ]);
+    let pdf = simple_with_program(
+        "/Subtype /TrueType",
+        32,
+        "FontFile2",
+        "",
+        &program,
+        b"BT /F1 12 Tf 72 720 Td (A) Tj ET",
+    );
+    assert_eq!(extract(&pdf), "A");
+}
+
+#[test]
+fn unknown_differences_name_resolved_through_the_font() {
+    // "g7" is not a standard glyph name; the font's post table says it is
+    // glyph 3, and its Unicode cmap maps glyph 3 to 'K'.
+    let program = sfnt(&[
+        (b"cmap", cmap_table(3, 1, &[(0x4B, 3)])),
+        (b"post", post_table(&[None, None, None, Some("g7")])),
+    ]);
+    let pdf = simple_with_program(
+        "/Subtype /TrueType /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /g7] >>",
+        32,
+        "FontFile2",
+        "",
+        &program,
+        b"BT /F1 12 Tf 72 720 Td (AB) Tj ET",
+    );
+    assert_eq!(extract(&pdf), "KB");
+}
+
+#[test]
+fn to_unicode_disables_the_simple_font_program_fallback() {
+    let mut b = PdfBuilder::new();
+    let catalog = b.reserve();
+    let tree = b.reserve();
+    let program_dict = format!("/Length1 {}", TYPE1_PROGRAM.len());
+    let file = b.add_stream(&program_dict, TYPE1_PROGRAM);
+    let descriptor = b.add(&format!("<< /Type /FontDescriptor /Flags 32 /FontFile {file} 0 R >>"));
+    let cmap = b.add_stream(
+        "",
+        b"1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <61> <0078> endbfchar",
+    );
+    let font = b.add(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Embedded /FontDescriptor {descriptor} 0 R /ToUnicode {cmap} 0 R >>"
+    ));
+    let content = b.add_stream("", b"BT /F1 12 Tf 72 720 Td (a) Tj ET");
+    let page = b.add(&format!(
+        "<< /Type /Page /Parent {tree} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {content} 0 R >>"
+    ));
+    b.set(catalog, &format!("<< /Type /Catalog /Pages {tree} 0 R >>"));
+    b.set(tree, &format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
+    b.root(catalog);
+    assert_eq!(extract(&b.build()), "x");
+}
+
 #[test]
 fn unicode_cmap_encoding_without_to_unicode() {
     let font = "<< /Type /Font /Subtype /Type0 /BaseFont /Custom /Encoding /UniGB-UCS2-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Custom >>] >>";

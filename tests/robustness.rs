@@ -61,12 +61,38 @@ fn seeds() -> Vec<Vec<u8>> {
     type0.set(tree, &format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
     type0.root(catalog);
 
+    // Type0 font without ToUnicode: text comes from the embedded TrueType
+    // program (stored uncompressed so mutations reach the font parser).
+    let mut embedded = PdfBuilder::new();
+    let catalog = embedded.reserve();
+    let tree = embedded.reserve();
+    let program = embedded.add_stream("", &truetype_with_cmap(&[('A', 1), ('B', 2), ('C', 3)]));
+    let font = embedded.add(&format!(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /Type /FontDescriptor /FontFile2 {program} 0 R >> >>] >>"
+    ));
+    let content = embedded.add_stream("", b"BT /F1 12 Tf 72 720 Td <000100020003> Tj ET");
+    let page = embedded.add(&format!(
+        "<< /Type /Page /Parent {tree} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {content} 0 R >>"
+    ));
+    embedded.set(catalog, &format!("<< /Type /Catalog /Pages {tree} 0 R >>"));
+    embedded.set(tree, &format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
+    embedded.root(catalog);
+
     vec![
         builder.build(),
         builder.build_compressed(),
         type0.build(),
         type0.build_compressed(),
+        embedded.build(),
     ]
+}
+
+#[test]
+fn embedded_program_seed_extracts_text() {
+    // Guards the seed itself: if it stopped exercising the font parser, the
+    // mutation tests below would silently lose coverage.
+    let seed = seeds().pop().unwrap();
+    assert_eq!(Document::parse(&seed).unwrap().extract_text().unwrap(), "ABC");
 }
 
 #[test]

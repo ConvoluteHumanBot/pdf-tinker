@@ -9,6 +9,9 @@
 //! git diff tests/corpus                     # review the changes
 //! ```
 //!
+//! On a mismatch the new output is written to `<name>.actual.txt`
+//! (gitignored) so it can be compared with any diff tool before blessing.
+//!
 //! `tests/corpus/private/` works the same way but is gitignored: use it for
 //! documents that must not be committed.
 
@@ -44,9 +47,20 @@ fn corpus_matches_expected_text() {
             std::fs::write(&expected_path, &actual).unwrap();
             continue;
         }
+        let actual_path = pdf_path.with_extension("actual.txt");
         match std::fs::read_to_string(&expected_path) {
-            Ok(expected) if expected.replace("\r\n", "\n") == actual => {}
-            Ok(_) => failures.push(format!("{}: output changed", pdf_path.display())),
+            Ok(expected) if expected.replace("\r\n", "\n") == actual => {
+                let _ = std::fs::remove_file(&actual_path);
+            }
+            Ok(_) => {
+                // Keep the new output next to the expected one for review.
+                std::fs::write(&actual_path, &actual).unwrap();
+                failures.push(format!(
+                    "{}: output changed (new output in {})",
+                    pdf_path.display(),
+                    actual_path.display()
+                ));
+            }
             Err(_) => failures.push(format!(
                 "{}: missing expected .txt (run with PDFRS_BLESS=1)",
                 pdf_path.display()

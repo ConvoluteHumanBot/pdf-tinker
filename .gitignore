@@ -13,6 +13,9 @@
 # Benchmark output
 /criterion
 
+# New corpus output written by tests/corpus.rs on a mismatch (for review).
+/tests/corpus/**/*.actual.txt
+
 # Private test documents: real PDFs that must not be committed.
 # Put shareable PDFs in tests/corpus/, confidential ones here.
 /tests/corpus/private/

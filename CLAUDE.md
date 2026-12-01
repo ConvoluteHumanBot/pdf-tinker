@@ -53,7 +53,10 @@ src/
 ├── filters/          flate (own inflate), lzw, ascii (hex/85/RLE), predictor (PNG/TIFF)
 ├── content/          ContentParser (operators, inline images), Interpreter (gstate, text state, XObjects),
 │                     ContentSink trait + GlyphInfo (public extension point)
-├── font/             Font (simple / composite), encodings, glyph_list, cmap (ToUnicode + CID), standard-14 widths
+├── font/             Font (simple / composite), encodings, glyph_list, cmap (ToUnicode + CID), standard-14 widths;
+│                     program.rs + sfnt.rs (TrueType/OpenType cmap+post) + cff.rs (charset, built-in
+│                     encoding) + type1.rs (cleartext built-in encoding): Unicode fallback for fonts
+│                     without ToUnicode (composite and simple); bytes.rs = bounds-checked readers
 └── text/             TextExtractor, TextOptions, TextSpan; layout.rs = glyphs -> spans -> lines
 ```
 
@@ -96,7 +99,7 @@ Prefer dependencies that are themselves free of `unsafe`. Runtime dependencies n
 - Integration tests build PDFs with `tests/common/mod.rs` (`PdfBuilder`, `text_document`, `single_page`, `append_update`, `build()` classic vs `build_compressed()` object streams + xref stream with predictor).
 - In tests, search PDFs as bytes (`find_bytes` / `rfind_bytes`). **Never** compute byte offsets on `String::from_utf8_lossy` output: the binary header shifts them.
 - Filter changes must keep the differential tests against `miniz_oxide` passing (that crate is a dev-dependency only).
-- Golden corpus: `tests/corpus/*.pdf` + `.txt`. Output changes are reviewed through `git diff` after `PDFRS_BLESS=1`. Confidential PDFs go in `tests/corpus/private/` (gitignored).
+- Golden corpus: `tests/corpus/*.pdf` + `.txt`. Output changes are reviewed through `git diff` after `PDFRS_BLESS=1`. Confidential PDFs go in `tests/corpus/private/` (gitignored). On a mismatch the test writes `<name>.actual.txt` (gitignored) next to the expected file. Compare the two, and only bless after confirming the change is an improvement. For private documents, summarise differences (character counts) rather than printing their text.
 
 ## Status (work in progress)
 
@@ -113,15 +116,16 @@ Done (v0.1, all tests green):
 
 Next (see the README roadmap):
 
-- [ ] Populate `tests/corpus/` with real-world PDFs and tune layout heuristics (`text/layout.rs`: `word_gap`, line tolerance 0.5×size, span join 0.3×size)
-- [ ] Parse TrueType `cmap` / CFF charsets for Identity CID fonts without ToUnicode
+- [x] Embedded font programs as Unicode fallback for composite fonts without ToUnicode (TrueType/OpenType `cmap` formats 0/4/6/12 + `post` names, CFF charsets; `CIDToGIDMap`)
+- [ ] Populate `tests/corpus/` with more real-world PDFs and tune layout heuristics (`text/layout.rs`: `word_gap`, line tolerance 0.5×size, span join 0.3×size). The first 14 private documents agree with OpenPDF or pypdf on every page-content character; remaining MuPDF differences come from form fields (out of scope).
+- [x] Font-program fallback for *simple* fonts (`font::apply_font_program`): Type 1 / CFF built-in encodings, symbolic TrueType via the (3,0)/(1,0) cmap + Unicode cmap / `post` names, unknown `/Differences` names. Precedence per ISO 32000-1 9.6.6; the program is decoded only when it can matter. Never read the Mac (1,0) cmap back to get Unicode for simple fonts: it just reinterprets the code as Mac Roman (a corpus regression caught this, `…` became `Ö`).
 - [ ] Text location/search API (glyph-level positions)
 - [ ] Encryption (`crypto` feature): RC4, AES-128/256
 - [ ] Incremental signing strategy (AcroForm only, ByteRange hashing, CMS/PAdES)
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
-Known limitations: vertical writing is treated as horizontal; bold/italic standard fonts use regular-face widths; predefined CJK CMaps other than UCS2/UTF16 are approximated as 2-byte Identity.
+Known limitations: fonts subset without any character tables (no ToUnicode, no `cmap`/`post`) are unrecoverable, so pdfrs outputs nothing rather than the raw glyph numbers MuPDF/pypdf print; CID-keyed CFF fonts carry no glyph names; vertical writing is treated as horizontal; bold/italic standard fonts use regular-face widths; predefined CJK CMaps other than UCS2/UTF16 are approximated as 2-byte Identity.
 
 ## Adding a new strategy
 
