@@ -221,17 +221,17 @@ Results for 14 real-world documents (December 2026, Intel Core Ultra 7 255H, WSL
 | Signing (RSA-2048, SHA-256, incremental) | Speed vs pdfrs | Peak memory | Added to the file |
 |---|---|---|---|
 | **pdfrs** | 1× (0.8–1.3 ms per document) | 3–6 MB | 3.7 KB |
-| OpenPDF | 7.6× slower | ~180 MB (JVM) | 20.6 KB |
-| pyHanko | 65× slower | ~70 MB | 6.5 KB |
+| OpenPDF | 7.2× slower | ~180 MB (JVM) | 20.6 KB |
+| pyHanko | 66× slower | ~70 MB | 6.5 KB |
 
 | Signing (ECDSA P-256, SHA-256, incremental) | Speed vs pdfrs | Peak memory | Added to the file |
 |---|---|---|---|
 | **pdfrs** | 1× (0.1–0.5 ms per document) | 3–6 MB | 2.7 KB |
-| OpenPDF | 28× slower | ~190 MB (JVM) | 20.6 KB |
-| pyHanko | 58× slower | ~70 MB | 5.3 KB |
+| OpenPDF | 27× slower | ~190 MB (JVM) | 20.6 KB |
+| pyHanko | 59× slower | ~70 MB | 5.2 KB |
 
 - **pdfrs was the fastest library on every document** for both operations.
-- **Signing time is mostly cryptography.** The RSA-2048 private-key operation takes ~0.8 ms and hashing ~0.25 ms per MB; parsing, writing the new revision and embedding the signature take 30–90 µs. With an ECDSA P-256 key the key operation takes ~0.09 ms, so pdfrs signs the same documents 3.7× faster in total (4.0 ms vs 14.8 ms). When you control the key, prefer P-256; RSA stays fully supported for certificates issued with RSA keys.
+- **Signing time is mostly cryptography.** The RSA-2048 private-key operation takes ~0.8 ms and hashing ~0.25 ms per MB; parsing, writing the new revision and embedding the signature take 30–90 µs. With an ECDSA P-256 key the key operation takes ~0.09 ms, so pdfrs signs the same documents 3.6× faster in total (4.2 ms vs 15.1 ms). When you control the key, prefer P-256; RSA stays fully supported for certificates issued with RSA keys.
 - **Signatures are sized exactly.** The space reserved for the signature is the CMS size computed from the key and certificate chain (plus 12 KB when a timestamp is added), not a fixed 16 KB.
 - **Large files can be signed without a second copy.** `pades::sign_appended` returns only the new revision. On a 52 MB PDF it peaks at 55 MB of memory and takes 14 ms, against 106 MB and 33 ms when the whole signed document is built in memory (as in the table above).
 - **The signed outputs are correct.** pyHanko validates every RSA output of the three libraries, and every P-256 output of pdfrs and pyHanko, as intact, valid and trusted. OpenPDF's P-256 signatures have correct values but label the algorithm with the key OID instead of `ecdsa-with-SHA256`, so pyHanko rejects them.
