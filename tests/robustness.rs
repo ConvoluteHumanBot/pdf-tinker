@@ -1,0 +1,165 @@
+//! Hostile and damaged input must never panic, hang or exhaust memory.
+//!
+//! This is a cheap, deterministic fuzzer that runs on every `cargo test`.
+//! (A coverage-guided `cargo fuzz` target can complement it later.)
+
+mod common;
+
+use common::*;
+use pdfrs::{Document, ParseOptions};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// Parses and extracts everything, ignoring errors: only panics fail.
+fn exercise(data: &[u8]) {
+    let options = ParseOptions::default().with_max_decoded_stream_size(1 << 22);
+    if let Ok(doc) = Document::parse_with(data, options) {
+        let _ = doc.extract_text();
+        if let Ok(n) = doc.page_count() {
+            for i in 0..n.min(4) {
+                if let Ok(page) = doc.page(i) {
+                    let _ = doc.page_content(&page);
+                }
+            }
+        }
+    }
+}
+
+fn seeds() -> Vec<Vec<u8>> {
+    let builder = text_document(&[
+        "BT /F1 12 Tf 72 720 Td (Hello) Tj [(W) -300 (orld)] TJ 0 -14 Td (line) Tj ET",
+        "q 1 0 0 1 10 10 cm BT /F1 9 Tf 1 0 0 1 50 50 Tm <414243> Tj ET Q",
+    ]);
+    let mut type0 = PdfBuilder::new();
+    let catalog = type0.reserve();
+    let tree = type0.reserve();
+    let cmap = type0.add_flate_stream(
+        "",
+        b"1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0001> <0005> <0041> endbfrange",
+    );
+    let font = type0.add(&format!(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /ToUnicode {cmap} 0 R /DescendantFonts [<< /Subtype /CIDFontType2 /W [1 [500 600]] >>] >>"
+    ));
+    let content = type0.add_flate_stream("", b"BT /F1 12 Tf 72 720 Td <000100020003> Tj ET");
+    let page = type0.add(&format!(
+        "<< /Type /Page /Parent {tree} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {content} 0 R >>"
+    ));
+    type0.set(catalog, &format!("<< /Type /Catalog /Pages {tree} 0 R >>"));
+    type0.set(tree, &format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
+    type0.root(catalog);
+
+    vec![
+        builder.build(),
+        builder.build_compressed(),
+        type0.build(),
+        type0.build_compressed(),
+    ]
+}
+
+#[test]
+fn random_byte_mutations() {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    for seed in seeds() {
+        for _ in 0..400 {
+            let mut data = seed.clone();
+            for _ in 0..1 + rng.below(8) {
+                let i = rng.below(data.len());
+                data[i] = rng.next() as u8;
+            }
+            exercise(&data);
+        }
+    }
+}
+
+#[test]
+fn structural_mutations() {
+    // Replace bytes with PDF-significant characters, which reach deeper
+    // into the parser than random bytes.
+    const INTERESTING: &[u8] = b"()<>[]{}/%\\ \n\r0123456789RobjendstreamTj";
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for seed in seeds() {
+        for _ in 0..400 {
+            let mut data = seed.clone();
+            for _ in 0..1 + rng.below(4) {
+                let i = rng.below(data.len());
+                data[i] = INTERESTING[rng.below(INTERESTING.len())];
+            }
+            exercise(&data);
+        }
+    }
+}
+
+#[test]
+fn truncation_at_every_step() {
+    for seed in seeds() {
+        let step = (seed.len() / 200).max(1);
+        for len in (0..seed.len()).step_by(step) {
+            exercise(&seed[..len]);
+        }
+    }
+}
+
+#[test]
+fn chunk_deletion_and_duplication() {
+    let mut rng = Rng(42);
+    for seed in seeds() {
+        for _ in 0..200 {
+            let a = rng.below(seed.len());
+            let b = (a + rng.below(64)).min(seed.len());
+            let mut deleted = seed[..a].to_vec();
+            deleted.extend_from_slice(&seed[b..]);
+            exercise(&deleted);
+            let mut duplicated = seed[..b].to_vec();
+            duplicated.extend_from_slice(&seed[a..]);
+            exercise(&duplicated);
+        }
+    }
+}
+
+#[test]
+fn pathological_constructs() {
+    let deep_array = format!("1 0 obj {} endobj", "[".repeat(50_000));
+    let deep_dict = format!("1 0 obj {} endobj", "<< /A ".repeat(50_000));
+    let huge_numbers = "1 0 obj << /Length 99999999999999999999 /N -1 /First 4294967296 >> stream\nx\nendstream endobj";
+    let self_ref = "1 0 obj 1 0 R endobj trailer << /Root 1 0 R >>";
+    let huge_xref = "%PDF-1.7\nxref\n0 4294967295\ntrailer << /Root 1 0 R >>\nstartxref\n9\n%%EOF";
+    let bad_objstm = "%PDF-1.7\n1 0 obj << /Type /ObjStm /N 999999999 /First 0 >> stream\n1 0 1 0 1 0\nendstream endobj trailer << /Root 2 0 R >>";
+    for input in [
+        &deep_array[..],
+        &deep_dict,
+        huge_numbers,
+        self_ref,
+        huge_xref,
+        bad_objstm,
+    ] {
+        exercise(input.as_bytes());
+    }
+}
+
+#[test]
+fn pathological_content_streams() {
+    let contents = [
+        "q ".repeat(100_000),
+        format!("BT /F1 12 Tf {} ET", "1 ".repeat(200_000)),
+        format!("BT /F1 12 Tf 72 720 Td ({}) Tj ET", "(".repeat(10_000)),
+        "BT /F1 1e308 Tf 1e308 0 0 1e308 0 0 Tm (overflow) Tj ET".to_owned(),
+        "BT /F1 12 Tf 0 0 0 0 0 0 Tm (degenerate) Tj ET".to_owned(),
+        "BI /W 99999 /H 99999 /BPC 8 /CS /RGB ID garbage".to_owned(),
+    ];
+    for content in &contents {
+        exercise(&single_page(content));
+    }
+}

@@ -1,0 +1,185 @@
+# pdfrs
+
+A fast, memory-efficient PDF library in Rust built around **operation-specific parsing strategies**: each operation reads only the parts of the file it needs.
+
+> **Project status: early development (v0.1, unreleased).** Text extraction works and is covered by tests. Other operations are planned. Expect the API to change until 1.0.
+
+## Why another PDF library?
+
+Most PDF libraries load the whole document into an object tree before doing anything. pdfrs instead treats each operation as a **strategy** that touches only the objects it needs:
+
+| Operation | What it reads | What it never builds |
+|---|---|---|
+| Text extraction *(available)* | page tree, content streams, fonts, form XObjects | images, annotations, a full object tree |
+| Signing in append mode *(planned)* | trailer, catalog, AcroForm, signature field | page contents, a full object tree |
+| Text location / search *(planned)* | same as text extraction, plus glyph geometry | anything else |
+| Editing *(planned)* | everything: a full, owned object model | n/a |
+
+Design principles:
+
+- **Lazy and zero-copy.** Opening a document reads only the cross-reference data. Objects are parsed when first requested and borrow names, strings and stream data straight from the input buffer.
+- **The core is written from scratch.** Lexer, parser, xref/object streams and every stream decoder live in this crate. External crates are allowed only for specialised domains such as cryptography (encryption, digital signatures).
+- **Robust against damaged and hostile files.** Broken xref tables, wrong offsets and wrong stream lengths are repaired. Nesting depth, decompressed size and page count are limited.
+- **100% safe Rust.** `unsafe_code` is forbidden for the whole package (library, tests, examples) via the `[lints]` table in `Cargo.toml`, and `tests/policy.rs` checks that the guard stays in place.
+- **Embeddable.** No runtime and no garbage collector, and `Document` is `Send + Sync`, so pages can be processed in parallel.
+
+## Quick start
+
+```rust
+let bytes = std::fs::read("document.pdf")?;
+let doc = pdfrs::Document::parse(&bytes)?;
+
+// Whole document; pages are separated by '\x0C' (form feed).
+println!("{}", doc.extract_text()?);
+
+// Per page, with options and positions.
+use pdfrs::text::{ReadingOrder, TextExtractor, TextOptions};
+let mut extractor = TextExtractor::with_options(
+    &doc,
+    TextOptions::default().with_reading_order(ReadingOrder::Positional),
+);
+for span in extractor.page_spans(0)? {
+    println!("{:?} {}", span.bbox, span.text);
+}
+```
+
+From the command line:
+
+```sh
+cargo run --release --example extract -- file.pdf              # plain text
+cargo run --release --example extract -- file.pdf --spans      # text with positions
+cargo run --release --example extract -- file.pdf --stream-order
+```
+
+## What works today
+
+### File structure
+
+| Feature | Status |
+|---|---|
+| Classic xref tables, xref streams, hybrid files | ✅ |
+| Object streams (compressed objects) | ✅ |
+| Incremental updates (`/Prev` chains, newest revision wins) | ✅ |
+| Repair: wrong `startxref`, shifted offsets, missing xref/trailer | ✅ by scanning the file for objects |
+| Wrong or indirect stream `/Length` | ✅ |
+| Page tree with inherited attributes (Resources, MediaBox, CropBox, Rotate), cycle protection | ✅ |
+| Encryption (RC4/AES) | ❌ `Error::Encrypted` |
+
+### Stream filters
+
+| Filter | Status |
+|---|---|
+| FlateDecode (with PNG/TIFF predictors) | ✅ written in this crate, tolerates truncated streams |
+| LZWDecode, ASCIIHexDecode, ASCII85Decode, RunLengthDecode | ✅ |
+| DCTDecode, JPXDecode, JBIG2Decode, CCITTFaxDecode | ❌ image filters, not needed for text (`Error::UnsupportedFilter`) |
+
+### Text extraction
+
+| Feature | Status |
+|---|---|
+| Text operators (`Tj`, `TJ`, `'`, `"`), text state, `cm`/`q`/`Q` | ✅ |
+| Word spacing from glyph positions (`TJ` kerning, separately placed words) | ✅ |
+| Reading order: positional (top to bottom, left to right) or content-stream order | ✅ |
+| Rotated text, superscripts/subscripts, "fake bold" de-duplication | ✅ |
+| Simple fonts: Standard/WinAnsi/MacRoman encodings, `/Differences`, glyph names | ✅ |
+| Type0/CID fonts: Identity-H/V, embedded CMaps, `/W` widths, UCS2/UTF16 CMaps | ✅ |
+| `ToUnicode` CMaps (bfchar, bfrange, arrays, ligatures, surrogate pairs) | ✅ |
+| Type3 fonts (FontMatrix-scaled widths) | ✅ |
+| Form XObjects (nested, recursion-safe), inline images skipped correctly | ✅ |
+| Invisible text (OCR layers): included or excluded by option | ✅ |
+| Positioned spans with bounding boxes | ✅ |
+| CID fonts with Identity encoding and **no** `ToUnicode` | ❌ needs the embedded font's character table |
+| Vertical writing (CJK) | ⚠️ treated as horizontal |
+| Predefined CJK CMaps (other than UCS2/UTF16) | ⚠️ code lengths approximated |
+
+## Work in progress and roadmap
+
+The next milestones, roughly in order:
+
+1. **Real-world validation.** Fill `tests/corpus/` with PDFs from many producers (Word, LaTeX, browsers, scanners with OCR, Acrobat) and refine the layout heuristics against them.
+2. **TrueType / CFF character tables.** Recover text from Identity-encoded CID fonts that have no `ToUnicode` map.
+3. **Text location / search API.** Glyph-level positions, search with match bounding boxes.
+4. **Encryption.** Standard security handler (RC4, AES-128/256) behind a `crypto` feature with external crypto crates.
+5. **Incremental signing.** A strategy that reads only the AcroForm, appends the signature field and a new xref section, and hashes the `/ByteRange` straight from the input buffer (CMS/PAdES through external crates, PKCS#11 for HSMs).
+6. **Editing.** An owned, mutable object model and a writer (full rewrite and incremental save).
+7. **Performance work.** Memory-mapped input, benchmarks, SIMD in hot loops if profiling justifies it, parallel page extraction.
+8. **Rendering** (long term). Another `ContentSink` on top of the same interpreter.
+
+## Architecture
+
+```text
+src/
+├── lexer.rs, parser.rs   zero-copy tokenizer and object parser
+├── object.rs             Object<'a>, Dict, Name, PdfString, Stream
+├── xref.rs, objstm.rs    xref tables/streams, incremental updates, repair
+├── filters/              stream decoders (flate, lzw, ascii, predictor)
+├── document.rs, page.rs  lazy object resolution, page tree, stream decoding
+├── content/              content-stream parser + interpreter (ContentSink trait)
+├── font/                 encodings, glyph list, CMaps, standard-14 metrics
+└── text/                 text extraction strategy (span grouping + layout)
+```
+
+Layers depend only on the layers below them:
+
+```text
+strategies   text::TextExtractor   (future: signing, editing, search, rendering)
+content      ContentParser + Interpreter  ->  ContentSink events
+document     Document::resolve / page / decode_stream (lazy, cached object streams)
+xref         object number -> byte offset / object stream slot
+parser       Object<'a> borrowing from the input bytes
+```
+
+New operations plug in on top of the shared layers:
+
+- **Content-based** operations (rendering, search, redaction) implement `content::ContentSink` and reuse the interpreter.
+- **Structural** operations (signing, metadata) call `Document::resolve` and touch only the objects they need.
+
+Cargo features keep builds lean: `text` (on by default) adds the font layer and the content interpreter, and a signing-only build can turn it off.
+
+## Testing
+
+```sh
+cargo test                                # all suites
+cargo test --test text_extraction         # one suite
+PDFRS_BLESS=1 cargo test --test corpus    # refresh golden files after an intended change
+```
+
+| Suite | Purpose |
+|---|---|
+| unit tests (`src/**`) | each layer in isolation: lexer, parser, filters (checked against a reference zlib), CMaps, encodings, layout |
+| `tests/document.rs` | xref variants, object streams, incremental updates, repair of damaged files, page tree |
+| `tests/text_extraction.rs` | one test per extraction rule: spacing, line breaking, ordering, encodings, Type0/ToUnicode, XObjects, inline images |
+| `tests/robustness.rs` | deterministic fuzzing (mutations, truncations, pathological inputs): must never panic or hang |
+| `tests/api.rs` | public API contract and trait guarantees (`Send + Sync`, error traits) |
+| `tests/policy.rs` | project policies stay enforced (no `unsafe` code) |
+| `tests/corpus.rs` | golden-file regressions over real PDFs in `tests/corpus/` |
+
+Breaking changes are guarded at three levels:
+
+1. **`tests/api.rs`** uses only the public API, so it stops compiling if that API changes.
+2. **Public types are `#[non_exhaustive]`.** Options and errors can grow without breaking callers.
+3. **CI runs `cargo semver-checks`** on every pull request, plus tests on Linux/Windows/macOS, the minimum Rust version (1.85), rustfmt, clippy and rustdoc.
+
+### Windows note
+
+If Smart App Control is enabled, Windows blocks locally built (unsigned) test binaries. `cargo build`, `clippy` and `doc` still work. To run the tests, use WSL: `scripts/wsl-test.sh` explains the one-time setup, which needs neither sudo nor a C toolchain.
+
+```sh
+wsl bash scripts/wsl-test.sh test
+```
+
+## License
+
+pdfrs is released under the [MIT License](LICENSE). Copyright (c) 2026 Alessandro Ragusi.
+
+Some built-in data tables (a glyph-name subset of the Adobe Glyph List and the Core 14 font widths) are derived from Adobe sources. Their notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Unless you state otherwise, any contribution you intentionally submit for inclusion in pdfrs is licensed under the MIT License, without additional terms or conditions.
+
+## Contributing
+
+- Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and the full test suite before opening a pull request.
+- Every bug fix comes with a test that reproduces it. Every new extraction rule gets its own test in `tests/text_extraction.rs`.
+- Changes to extracted text show up as `tests/corpus` diffs. Review them, then bless them.
+- Keep the core dependency-free. Propose any new dependency in an issue first.
+- No `unsafe` code. Lifting this policy is a maintainer decision and must be discussed first.

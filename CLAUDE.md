@@ -1,0 +1,123 @@
+# CLAUDE.md
+
+Guidance for Claude Code (and humans) working on this repository. `README.md` is the user-facing overview; this file is about **how to work on the code** and **where things stand**.
+
+## Project in one paragraph
+
+pdfrs is a Rust PDF library built around **operation-specific parsing strategies**: each operation (text extraction now; signing, search, editing and rendering later) parses only the objects it needs. The core (lexer, parser, xref, filters, fonts, content interpreter) is written from scratch with **no runtime dependencies**. External crates are acceptable only for specialised domains (cryptography for encryption and signing). Goals, in order: correctness on real-world (often broken) files, speed, low memory use.
+
+## License
+
+MIT, Copyright (c) 2026 Alessandro Ragusi (`LICENSE`, `license = "MIT"` in Cargo.toml). Data derived from third-party sources must be credited in `THIRD_PARTY_NOTICES.md` and in a header comment in the source file: Adobe Glyph List (BSD-3-Clause) in `font/glyph_list.rs`, and the Adobe Core 14 AFM widths in `font/standard.rs`. Never copy code or data with incompatible licenses (GPL, LGPL, AGPL, e.g. from MuPDF or Poppler) into the crate. New dependencies must have MIT-compatible licenses.
+
+## Commands
+
+The Rust toolchain is installed in `~/.cargo/bin` and may not be on `PATH` in a fresh shell. In PowerShell, prepend it with `$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"`.
+
+```sh
+cargo build
+cargo fmt                                            # rustfmt.toml: max_width = 120
+cargo clippy --all-targets -- -D warnings            # must be clean
+cargo clippy --no-default-features --all-targets -- -D warnings
+cargo doc --no-deps                                  # RUSTDOCFLAGS=-D warnings in CI
+cargo test                                           # see Windows caveat below
+PDFRS_BLESS=1 cargo test --test corpus               # rewrite golden files (review the diff!)
+cargo run --release --example extract -- file.pdf [--spans] [--stream-order]
+```
+
+**Windows caveat:** on the main development machine, Smart App Control blocks locally built test executables (`os error 4551`). Build, clippy and doc work on Windows, but **tests must run in WSL**:
+
+```sh
+wsl.exe -d Ubuntu-26.04 --cd <repo> -- bash scripts/wsl-test.sh test [--test text_extraction]
+```
+
+The script uses a user-level rustup in WSL with the musl target linked by `rust-lld`, so it needs no sudo and no C toolchain. Build output goes to `~/pdfrs-target`. Do not suggest turning Smart App Control off: that cannot be undone without reinstalling Windows.
+
+## Architecture
+
+```text
+src/
+├── lib.rs            public re-exports; #![forbid(unsafe_code)], #![warn(missing_docs)]
+├── error.rs          Error (non_exhaustive), Result
+├── geom.rs           Point, Rect, Matrix (PDF row-vector convention: a.then(&b) = apply a, then b)
+├── object.rs         Object<'a>, Dict<'a> (Vec of pairs, linear lookup), Name, PdfString, Stream, ObjId
+├── lexer.rs          zero-copy tokenizer; never fails; decode_* helpers; find/rfind/memchr
+├── parser.rs         objects, indirect objects, stream data (Length fallback: search for "endstream")
+├── xref.rs           load (startxref + /Prev chain, hybrid XRefStm) and reconstruct (scan for "n g obj")
+├── objstm.rs         object streams
+├── document.rs       Document<'a>: lazy resolve, repaired-xref fallback, objstm cache (Mutex), page tree (OnceLock)
+├── page.rs           Page<'a> with inherited attributes resolved
+├── filters/          flate (own inflate), lzw, ascii (hex/85/RLE), predictor (PNG/TIFF)
+├── content/          ContentParser (operators, inline images), Interpreter (gstate, text state, XObjects),
+│                     ContentSink trait + GlyphInfo (public extension point)
+├── font/             Font (simple / composite), encodings, glyph_list, cmap (ToUnicode + CID), standard-14 widths
+└── text/             TextExtractor, TextOptions, TextSpan; layout.rs = glyphs -> spans -> lines
+```
+
+Key flows:
+
+- `Document::parse`: `xref::load` → on failure, or if the catalog doesn't resolve, `xref::reconstruct`. An encrypted trailer → `Error::Encrypted`.
+- `Document::resolve(id)`: missing or free entry → `Object::Null` (per the spec). A parse failure retries once against a lazily built repaired xref.
+- Text: `TextExtractor::page_text` → `Document::page_content` (decoded, concatenated) → `Interpreter::run` with a `SpanCollector` sink → `layout::arrange`.
+- Feature `text` (default) gates `font/`, `content::Interpreter` and `text/`. The lexer, parser, document and filters are always built.
+
+## Unsafe code policy (strict)
+
+**Never write `unsafe` code unless the maintainer explicitly asks for it in the conversation.** This covers `unsafe` blocks, functions, traits and impls, and unsafe attributes such as `#[unsafe(no_mangle)]`, `#[unsafe(export_name)]` and `#[unsafe(link_section)]` (a future C ABI will hit these). If something seems to need `unsafe` (performance, FFI, mmap), stop and propose the trade-off. Do not work around the policy.
+
+It is enforced at three levels. Do not weaken any of them without that explicit approval:
+
+1. `Cargo.toml` → `[lints.rust] unsafe_code = "forbid"`, which applies to every target (lib, tests, examples, benches, build scripts) and cannot be overridden by `#[allow]`.
+2. `src/lib.rs` → `#![forbid(unsafe_code)]`.
+3. `tests/policy.rs` fails if either guard is removed or changed.
+
+Prefer dependencies that are themselves free of `unsafe`. Runtime dependencies need maintainer approval anyway (see the project paragraph above).
+
+## Conventions
+
+- **No panics on input.** Index with `.get()`, use checked or saturating arithmetic on values read from the file, and bound every allocation sized by file data. Any panic found by `tests/robustness.rs` is a bug.
+- **Lenient parsing, strict limits.** Recover from malformed input (skip bad operators, repair xref, guess lengths) but enforce limits: `MAX_DEPTH` (nesting), `ParseOptions::max_decoded_stream_size`, `MAX_FORM_DEPTH`, `MAX_GSTATE_DEPTH`, `MAX_PAGES`, CMap `MAX_ENTRIES`.
+- **Zero-copy first.** Borrow from `&'a [u8]`. Use `Cow` where decoding is sometimes needed. Objects from object streams are `into_owned()`.
+- **API stability.** Public structs and enums that may grow are `#[non_exhaustive]`, and options use `Default` plus `with_*` builders. Anything added to the public surface needs a line in `tests/api.rs`. Keep internals `pub(crate)`.
+- **Docs.** Every public item has a doc comment (`missing_docs` is on).
+- **Byte-string comparisons:** compare `Option<&[u8]>` with `Some(&b"Name"[..])`. In `match` patterns `Some(b"Name")` works.
+- **Lifetimes:** `Document<'a>` is invariant in `'a`. Helpers taking both `&Document<'a>` and `&Dict<'a>` must name the same `'a`.
+
+## Testing rules
+
+- Every bug fix comes with a regression test. Every new extraction rule gets its own small test in `tests/text_extraction.rs`.
+- Integration tests build PDFs with `tests/common/mod.rs` (`PdfBuilder`, `text_document`, `single_page`, `append_update`, `build()` classic vs `build_compressed()` object streams + xref stream with predictor).
+- In tests, search PDFs as bytes (`find_bytes` / `rfind_bytes`). **Never** compute byte offsets on `String::from_utf8_lossy` output: the binary header shifts them.
+- Filter changes must keep the differential tests against `miniz_oxide` passing (that crate is a dev-dependency only).
+- Golden corpus: `tests/corpus/*.pdf` + `.txt`. Output changes are reviewed through `git diff` after `PDFRS_BLESS=1`. Confidential PDFs go in `tests/corpus/private/` (gitignored).
+
+## Status (work in progress)
+
+Done (v0.1, all tests green):
+
+- [x] Lexer, parser, object model, xref tables/streams, object streams, incremental updates, repair
+- [x] Filters: Flate, LZW, ASCIIHex, ASCII85, RunLength, PNG/TIFF predictors
+- [x] Page tree with inheritance, content stream concatenation
+- [x] Content interpreter with `ContentSink`, form XObjects, inline images
+- [x] Fonts: simple encodings + Differences, Type0 (Identity, embedded CMaps, UCS2), ToUnicode, Type3, standard-14 widths
+- [x] Text extraction: spans, positional and content-stream order, rotated text, fake-bold dedup, invisible-text option
+- [x] Test suites (unit, document, text_extraction, robustness, api, policy, corpus harness) and CI workflow
+- [x] No-unsafe policy enforced package-wide (`[lints.rust]`, lib.rs attribute, `tests/policy.rs`)
+
+Next (see the README roadmap):
+
+- [ ] Populate `tests/corpus/` with real-world PDFs and tune layout heuristics (`text/layout.rs`: `word_gap`, line tolerance 0.5×size, span join 0.3×size)
+- [ ] Parse TrueType `cmap` / CFF charsets for Identity CID fonts without ToUnicode
+- [ ] Text location/search API (glyph-level positions)
+- [ ] Encryption (`crypto` feature): RC4, AES-128/256
+- [ ] Incremental signing strategy (AcroForm only, ByteRange hashing, CMS/PAdES)
+- [ ] Owned object model + writer for editing
+- [ ] Benchmarks, mmap input, cargo-fuzz targets
+
+Known limitations: vertical writing is treated as horizontal; bold/italic standard fonts use regular-face widths; predefined CJK CMaps other than UCS2/UTF16 are approximated as 2-byte Identity.
+
+## Adding a new strategy
+
+1. **Content-based:** create a module (behind a Cargo feature), implement `content::ContentSink`, and drive it with `content::Interpreter` like `text::TextExtractor::collect` does.
+2. **Structural** (e.g. signing): use `Document::trailer`, `catalog`, `resolve` and `resolve_dict`. Do not walk or materialise unrelated objects.
+3. Add focused tests plus at least one robustness seed, update `tests/api.rs` for new public items, and update the status lists in this file and in `README.md`.

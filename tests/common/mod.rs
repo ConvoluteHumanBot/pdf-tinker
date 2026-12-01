@@ -1,0 +1,299 @@
+//! Test helpers: a small PDF writer producing valid files with exact
+//! offsets, in both classic (xref table) and compressed (object streams +
+//! xref stream) layouts.
+
+#![allow(dead_code)]
+
+use miniz_oxide::deflate::compress_to_vec_zlib;
+
+pub fn zlib(data: &[u8]) -> Vec<u8> {
+    compress_to_vec_zlib(data, 6)
+}
+
+#[derive(Clone)]
+enum Body {
+    Plain(String),
+    Stream { dict: String, data: Vec<u8> },
+}
+
+#[derive(Clone, Default)]
+pub struct PdfBuilder {
+    objects: Vec<(u32, Body)>,
+    next: u32,
+    root: u32,
+    trailer_extra: String,
+}
+
+impl PdfBuilder {
+    pub fn new() -> Self {
+        PdfBuilder {
+            next: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Reserves an object number to be filled later with `set*`.
+    pub fn reserve(&mut self) -> u32 {
+        let n = self.next;
+        self.next += 1;
+        n
+    }
+
+    /// Sets (or replaces) a plain object.
+    pub fn set(&mut self, num: u32, body: &str) {
+        self.objects.retain(|(n, _)| *n != num);
+        self.objects.push((num, Body::Plain(body.to_owned())));
+    }
+
+    pub fn add(&mut self, body: &str) -> u32 {
+        let n = self.reserve();
+        self.set(n, body);
+        n
+    }
+
+    /// Adds a stream; `dict` holds extra entries (without `/Length`).
+    pub fn set_stream(&mut self, num: u32, dict: &str, data: &[u8]) {
+        self.objects.retain(|(n, _)| *n != num);
+        self.objects.push((
+            num,
+            Body::Stream {
+                dict: dict.to_owned(),
+                data: data.to_vec(),
+            },
+        ));
+    }
+
+    pub fn add_stream(&mut self, dict: &str, data: &[u8]) -> u32 {
+        let n = self.reserve();
+        self.set_stream(n, dict, data);
+        n
+    }
+
+    pub fn add_flate_stream(&mut self, dict: &str, data: &[u8]) -> u32 {
+        self.add_stream(&format!("{dict} /Filter /FlateDecode"), &zlib(data))
+    }
+
+    pub fn root(&mut self, num: u32) {
+        self.root = num;
+    }
+
+    pub fn trailer_extra(&mut self, extra: &str) {
+        self.trailer_extra = extra.to_owned();
+    }
+
+    fn size(&self) -> u32 {
+        self.objects.iter().map(|(n, _)| *n).max().unwrap_or(0) + 1
+    }
+
+    fn sorted(&self) -> Vec<(u32, Body)> {
+        let mut objs = self.objects.clone();
+        objs.sort_by_key(|(n, _)| *n);
+        objs
+    }
+
+    /// Classic layout: uncompressed objects and an `xref` table.
+    pub fn build(&self) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = vec![None; self.size() as usize];
+        for (num, body) in self.sorted() {
+            offsets[num as usize] = Some(out.len());
+            write_object(&mut out, num, &body);
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+        for (i, off) in offsets.iter().enumerate() {
+            match off {
+                Some(o) if i > 0 => out.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes()),
+                _ => out.extend_from_slice(b"0000000000 65535 f\r\n"),
+            }
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root {} 0 R {} >>\nstartxref\n{}\n%%EOF\n",
+                offsets.len(),
+                self.root,
+                self.trailer_extra,
+                xref_offset
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    /// Compressed layout: plain objects go into one object stream, and the
+    /// cross-reference data is a Flate-compressed xref stream with a PNG
+    /// predictor.
+    pub fn build_compressed(&self) -> Vec<u8> {
+        let objs = self.sorted();
+        let objstm_num = self.size();
+        let xref_num = objstm_num + 1;
+        let size = xref_num + 1;
+
+        // Object stream contents.
+        let mut header = String::new();
+        let mut body = Vec::new();
+        let mut compressed = Vec::new(); // (num, index)
+        for (num, b) in &objs {
+            if let Body::Plain(text) = b {
+                header.push_str(&format!("{} {} ", num, body.len()));
+                compressed.push((*num, compressed.len() as u32));
+                body.extend_from_slice(text.as_bytes());
+                body.push(b'\n');
+            }
+        }
+        let mut objstm_data = header.clone().into_bytes();
+        objstm_data.extend_from_slice(&body);
+
+        let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets: Vec<Option<usize>> = vec![None; size as usize];
+        for (num, b) in &objs {
+            if let Body::Stream { .. } = b {
+                offsets[*num as usize] = Some(out.len());
+                write_object(&mut out, *num, b);
+            }
+        }
+        offsets[objstm_num as usize] = Some(out.len());
+        write_object(
+            &mut out,
+            objstm_num,
+            &Body::Stream {
+                dict: format!(
+                    "/Type /ObjStm /N {} /First {} /Filter /FlateDecode",
+                    compressed.len(),
+                    header.len()
+                ),
+                data: zlib(&objstm_data),
+            },
+        );
+        let xref_offset = out.len();
+        offsets[xref_num as usize] = Some(xref_offset);
+
+        // Rows: type (1 byte), field 2 (4 bytes), field 3 (2 bytes).
+        let mut rows: Vec<[u8; 7]> = Vec::new();
+        for num in 0..size {
+            let mut row = [0u8; 7];
+            if let Some(off) = offsets[num as usize] {
+                row[0] = 1;
+                row[1..5].copy_from_slice(&(off as u32).to_be_bytes());
+            } else if let Some(&(_, idx)) = compressed.iter().find(|(n, _)| *n == num) {
+                row[0] = 2;
+                row[1..5].copy_from_slice(&objstm_num.to_be_bytes());
+                row[5..7].copy_from_slice(&(idx as u16).to_be_bytes());
+            } else {
+                row[5..7].copy_from_slice(&0xFFFFu16.to_be_bytes());
+            }
+            rows.push(row);
+        }
+        // PNG "Up" predictor on every row.
+        let mut predicted = Vec::new();
+        let mut prev = [0u8; 7];
+        for row in &rows {
+            predicted.push(2u8);
+            for i in 0..7 {
+                predicted.push(row[i].wrapping_sub(prev[i]));
+            }
+            prev = *row;
+        }
+        write_object(
+            &mut out,
+            xref_num,
+            &Body::Stream {
+                dict: format!(
+                    "/Type /XRef /Size {size} /W [1 4 2] /Root {} 0 R {} /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >>",
+                    self.root, self.trailer_extra
+                ),
+                data: zlib(&predicted),
+            },
+        );
+        out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+        out
+    }
+}
+
+fn write_object(out: &mut Vec<u8>, num: u32, body: &Body) {
+    out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+    match body {
+        Body::Plain(text) => out.extend_from_slice(text.as_bytes()),
+        Body::Stream { dict, data } => {
+            out.extend_from_slice(format!("<< {dict} /Length {} >>\nstream\n", data.len()).as_bytes());
+            out.extend_from_slice(data);
+            out.extend_from_slice(b"\nendstream");
+        }
+    }
+    out.extend_from_slice(b"\nendobj\n");
+}
+
+/// Byte offset of the first occurrence of `needle`.
+pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Byte offset of the last occurrence of `needle`.
+pub fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+/// Appends an incremental update replacing/adding `objects`.
+pub fn append_update(base: &[u8], objects: &[(u32, Vec<u8>)], root: u32) -> Vec<u8> {
+    let idx = rfind_bytes(base, b"startxref").expect("base has startxref");
+    let tail = String::from_utf8_lossy(&base[idx + 9..]).into_owned();
+    let prev: usize = tail.split_whitespace().next().unwrap().parse().unwrap();
+    let size = objects.iter().map(|(n, _)| *n).max().unwrap() + 1;
+
+    let mut out = base.to_vec();
+    let mut offsets = Vec::new();
+    for (num, body) in objects {
+        offsets.push((*num, out.len()));
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(b"xref\n");
+    for (num, off) in &offsets {
+        out.extend_from_slice(format!("{num} 1\n{off:010} 00000 n\r\n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {size} /Root {root} 0 R /Prev {prev} >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    out
+}
+
+pub const HELVETICA: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+
+/// Builder pre-populated with a catalog, a page tree and one page per
+/// content string, all using Helvetica as `/F1`.
+pub fn text_document(pages: &[&str]) -> PdfBuilder {
+    let mut b = PdfBuilder::new();
+    let catalog = b.reserve();
+    let tree = b.reserve();
+    let font = b.add(HELVETICA);
+    let mut kids = Vec::new();
+    for content in pages {
+        let content = b.add_stream("", content.as_bytes());
+        let page = b.add(&format!(
+            "<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font} 0 R >> >> /Contents {content} 0 R >>"
+        ));
+        kids.push(format!("{page} 0 R"));
+    }
+    b.set(catalog, &format!("<< /Type /Catalog /Pages {tree} 0 R >>"));
+    b.set(
+        tree,
+        &format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), kids.len()),
+    );
+    b.root(catalog);
+    b
+}
+
+/// Single-page document with Helvetica as `/F1`.
+pub fn single_page(content: &str) -> Vec<u8> {
+    text_document(&[content]).build()
+}
+
+/// Text of every page, using default options.
+pub fn extract(pdf: &[u8]) -> String {
+    pdfrs::Document::parse(pdf)
+        .expect("document parses")
+        .extract_text()
+        .expect("text extraction succeeds")
+}

@@ -1,0 +1,38 @@
+﻿# Build output
+/target
+
+# Linux build output when running tests through scripts/wsl-test.sh
+# (normally outside the repo in ~/pdfrs-target, ignored here just in case)
+/pdfrs-target
+
+# Fuzzing artifacts (cargo-fuzz, planned)
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+
+# Benchmark output
+/criterion
+
+# Private test documents: real PDFs that must not be committed.
+# Put shareable PDFs in tests/corpus/, confidential ones here.
+/tests/corpus/private/
+
+# Claude Code: per-user settings (CLAUDE.md and shared .claude/settings.json are committed)
+.claude/settings.local.json
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.iml
+*.swp
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Patch/merge leftovers
+*.orig
+*.rej
+*.bak

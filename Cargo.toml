@@ -1,0 +1,67 @@
+[package]
+name = "pdfrs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A fast PDF library with operation-specific parsing strategies"
+authors = ["Alessandro Ragusi"]
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/ConvoluteHumanBot/pdf-tinker"
+keywords = ["pdf", "text-extraction", "parser"]
+categories = ["parser-implementations", "text-processing"]
+
+# Project policy: no unsafe code anywhere in the package (library, tests,
+# examples, benches, build scripts). `forbid` cannot be overridden by
+# `#[allow(unsafe_code)]` in source. Lifting this requires an explicit
+# decision by the maintainer; tests/policy.rs fails if it is removed.
+[lints.rust]
+unsafe_code = "forbid"
+
+[features]
+default = ["text"]
+# Text extraction strategy (content-stream interpreter + font decoding + layout).
+text = []
+
+[dependencies]
+# The PDF core is intentionally dependency-free. External crates are reserved
+# for specialised domains (e.g. cryptography for encryption and signatures).
+
+[dev-dependencies]
+# Reference zlib implementation: used only by tests to produce compressed
+# fixtures and to differentially test our own inflate implementation.
+miniz_oxide = "0.8"
+
+# The integration suites exercise the text strategy; they are skipped when
+# building without it (e.g. `cargo test --no-default-features`).
+[[test]]
+name = "api"
+required-features = ["text"]
+
+[[test]]
+name = "corpus"
+required-features = ["text"]
+
+[[test]]
+name = "document"
+required-features = ["text"]
+
+[[test]]
+name = "robustness"
+required-features = ["text"]
+
+[[test]]
+name = "text_extraction"
+required-features = ["text"]
+
+[[example]]
+name = "extract"
+required-features = ["text"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[profile.test]
+# The robustness tests run many iterations; keep them fast.
+opt-level = 1

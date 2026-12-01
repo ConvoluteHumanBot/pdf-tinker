@@ -1,0 +1,64 @@
+//! # pdfrs
+//!
+//! A fast PDF library built around **operation-specific parsing strategies**:
+//! each operation reads only the parts of the file it needs.
+//!
+//! Opening a [`Document`] reads just the cross-reference data. Objects are
+//! located through it and parsed lazily, borrowing names, strings and
+//! stream data directly from the input buffer (zero copy). Strategies such
+//! as [`text`] extraction then walk only the objects relevant to them.
+//!
+//! ## Layers
+//!
+//! ```text
+//! strategies      text (TextExtractor), ... future: signing, editing, rendering
+//! content         content-stream parser + interpreter (ContentSink trait)
+//! document        lazy object resolution, page tree, stream decoding
+//! xref            xref tables/streams, incremental updates, repair
+//! parser / lexer  zero-copy tokenizer and object parser
+//! ```
+//!
+//! ## Example
+//!
+//! ```no_run
+//! let bytes = std::fs::read("document.pdf")?;
+//! let doc = pdfrs::Document::parse(&bytes)?;
+//! println!("{} pages", doc.page_count()?);
+//! # #[cfg(feature = "text")]
+//! println!("{}", doc.extract_text()?);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## Robustness
+//!
+//! Real-world PDFs are often damaged. The parser recovers from wrong
+//! offsets, bad stream lengths, missing keywords and broken xref tables
+//! (by scanning the file), and enforces limits on nesting depth and
+//! decompressed sizes so hostile files cannot exhaust the stack or memory.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod content;
+mod document;
+mod error;
+mod filters;
+// Font decoding and the content interpreter are only needed by
+// content-based strategies; signing-only builds can leave them out.
+#[cfg(feature = "text")]
+mod font;
+mod geom;
+mod lexer;
+mod object;
+mod objstm;
+mod page;
+mod parser;
+#[cfg(feature = "text")]
+pub mod text;
+mod xref;
+
+pub use document::{Document, ParseOptions};
+pub use error::{Error, Result};
+pub use geom::{Matrix, Point, Rect};
+pub use object::{Dict, Name, ObjId, Object, PdfString, Stream};
+pub use page::Page;
