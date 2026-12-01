@@ -204,17 +204,30 @@ The next milestones, roughly in order:
 
 ## Performance
 
-Performance is tracked in a separate benchmark repository (`pdf-tinker-bench`). It compares text extraction against OpenPDF (Java), MuPDF (C, through PyMuPDF) and pypdf (Python) on the same documents, measuring speed, peak memory and character coverage.
+Performance is tracked in a separate benchmark repository (`pdf-tinker-bench`). It compares pdfrs with other libraries on the same documents, measuring speed and peak memory:
+- **text extraction** against OpenPDF (Java), MuPDF (C, through PyMuPDF) and pypdf (Python), with a character coverage check;
+- **signing** against OpenPDF and pyHanko (Python).
 
-On a first corpus of 14 real-world documents (December 2026, Intel Core Ultra 7 255H, WSL), pdfrs was the fastest library on every document. Its median per-document warm time compares as follows:
+Results for 14 real-world documents (December 2026, Intel Core Ultra 7 255H, WSL, native release build). The speed figure is the geometric mean of per-document warm-time ratios:
 
-| Library | Speed vs pdfrs | Peak memory |
+| Text extraction | Speed vs pdfrs | Peak memory |
 |---|---|---|
-| MuPDF | 2.8× slower | ~57 MB |
-| OpenPDF | 6.5× slower | ~290 MB (JVM) |
-| pypdf | 14× slower | ~37 MB |
+| **pdfrs** | 1× (68 ms for all 14 documents) | 4–5 MB |
+| MuPDF | 5.5× slower | ~57 MB |
+| OpenPDF | 12.6× slower | ~290 MB (JVM) |
+| pypdf | 29× slower | ~44 MB |
 
-pdfrs itself peaked at 1–2 MB. Peak memory includes each runtime (JVM, Python interpreter). Treat these as indicative numbers, not a rigorous comparison.
+| Signing (RSA-2048, SHA-256, incremental) | Speed vs pdfrs | Peak memory |
+|---|---|---|
+| **pdfrs** | 1× (0.8–1.2 ms per document) | 4–6 MB |
+| OpenPDF | 7.6× slower | ~180 MB (JVM) |
+| pyHanko | 64× slower | ~70 MB |
+
+- **pdfrs was the fastest library on every document** for both operations.
+- **The signed outputs are all correct.** All 42 (14 documents × 3 libraries) were validated with pyHanko as intact, valid and trusted.
+- **Runtimes are included.** Peak memory counts each library's runtime (JVM, Python interpreter).
+
+Treat these as indicative numbers, not a rigorous comparison.
 
 ## Architecture
 
