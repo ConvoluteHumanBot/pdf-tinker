@@ -1,6 +1,8 @@
 //! Preparing a signature: field, widget, signature dictionary with a
 //! `/Contents` placeholder, and the exact `/ByteRange`.
 
+use std::collections::HashMap;
+
 use super::date::pdf_date;
 use super::read;
 use super::{SignOptions, SignedData, SubFilter, appearance};
@@ -184,21 +186,33 @@ pub(crate) fn prepare_with<'a>(
     }
 
     let sig_id = update.allocate();
-    let rect = options.rect.unwrap_or_default();
     let time = options.signing_time.unwrap_or_else(std::time::SystemTime::now);
-    let appearance_stream = match (&options.appearance, options.rect) {
-        (Some(look), Some(r)) if !is_timestamp => appearance::build(&mut update, r, look, default_lines(options, time)),
-        _ => empty_appearance(rect),
+    let field_id = if options.additional_widgets.is_empty() {
+        // One appearance: a merged field and widget dictionary.
+        let rect = options.rect.unwrap_or_default();
+        let mut image = None;
+        let appearance_stream = match (&options.appearance, options.rect) {
+            (Some(look), Some(r)) if !is_timestamp => {
+                appearance::build(&mut update, r, look, default_lines(options, time), &mut image)
+            }
+            _ => empty_appearance(rect),
+        };
+        let appearance = update.add(appearance_stream);
+        let field_id = update.add(Object::Dictionary(field_dict(
+            &field_name,
+            sig_id,
+            page_id,
+            rect,
+            appearance,
+        )));
+        add_to_page(doc, &mut update, &page, page_id, &[field_id]);
+        field_id
+    } else {
+        if is_timestamp {
+            return Err(Error::InvalidInput("a document timestamp has no appearance"));
+        }
+        multi_widget_field(doc, &mut update, options, &field_name, sig_id, (page, page_id), time)?
     };
-    let appearance = update.add(appearance_stream);
-    let field_id = update.add(Object::Dictionary(field_dict(
-        &field_name,
-        sig_id,
-        page_id,
-        rect,
-        appearance,
-    )));
-    add_to_page(doc, &mut update, &page, page_id, field_id);
 
     let mut catalog = doc.catalog()?;
     let mut catalog_changed = add_to_acroform(doc, &mut update, &mut catalog, field_id);
@@ -309,28 +323,112 @@ fn field_dict(field_name: &str, sig: ObjId, page: ObjId, rect: Rect, appearance:
     field.insert(key("FT"), name("Sig"));
     field.insert(key("T"), text_string(field_name));
     field.insert(key("V"), Object::Reference(sig));
-    field.insert(key("Rect"), rect_array(rect));
-    field.insert(key("F"), Object::Integer(WIDGET_FLAGS));
-    field.insert(key("P"), Object::Reference(page));
-    let mut ap = Dict::new();
-    ap.insert(key("N"), Object::Reference(appearance));
-    field.insert(key("AP"), Object::Dictionary(ap));
+    // Then the widget entries after /Type and /Subtype (same key order as always).
+    for (k, v) in widget_dict(page, rect, appearance).iter().skip(2) {
+        field.insert(k.clone(), v.clone());
+    }
     field
 }
 
-/// Adds the widget to the page's `/Annots`, rewriting only what holds it:
+/// A widget annotation (one appearance of the signature).
+fn widget_dict(page: ObjId, rect: Rect, appearance: ObjId) -> Dict<'static> {
+    let mut widget = Dict::new();
+    widget.insert(key("Type"), name("Annot"));
+    widget.insert(key("Subtype"), name("Widget"));
+    widget.insert(key("Rect"), rect_array(rect));
+    widget.insert(key("F"), Object::Integer(WIDGET_FLAGS));
+    widget.insert(key("P"), Object::Reference(page));
+    let mut ap = Dict::new();
+    ap.insert(key("N"), Object::Reference(appearance));
+    widget.insert(key("AP"), Object::Dictionary(ap));
+    widget
+}
+
+/// A signature field shown in several places: the field dictionary holds
+/// the signature (`/V`) and one widget per place in `/Kids` (ISO 32000-1
+/// 12.5.6.19 and 12.7.3.1: a field may have several widget annotations).
+/// The first widget is [`SignOptions::page`] / [`SignOptions::rect`], then
+/// [`SignOptions::additional_widgets`]. Appearances of the same size, and
+/// the image, are written once and shared. Returns the field id.
+fn multi_widget_field<'a>(
+    doc: &Document<'a>,
+    update: &mut IncrementalUpdate<'_, 'a>,
+    options: &SignOptions,
+    field_name: &str,
+    sig_id: ObjId,
+    first_page: (Page<'a>, ObjId),
+    time: std::time::SystemTime,
+) -> Result<ObjId> {
+    let field_id = update.allocate();
+    let lines = default_lines(options, time);
+    let mut image = None;
+    // Appearance stream per (visible, width, height).
+    let mut appearances: HashMap<(bool, u64, u64), ObjId> = HashMap::new();
+    // Pages in first-use order, each with its widgets.
+    let mut pages: Vec<(usize, Page<'a>, ObjId, Vec<ObjId>)> =
+        vec![(options.page, first_page.0, first_page.1, Vec::new())];
+    let places = std::iter::once((options.page, options.rect))
+        .chain(options.additional_widgets.iter().map(|w| (w.page, Some(w.rect))));
+    let mut kids = Vec::new();
+    for (page_index, rect) in places {
+        let slot = match pages.iter().position(|(i, ..)| *i == page_index) {
+            Some(slot) => slot,
+            None => {
+                let page = doc.page(page_index)?;
+                let id = page
+                    .id()
+                    .ok_or(Error::InvalidInput("the target page is not an indirect object"))?;
+                pages.push((page_index, page, id, Vec::new()));
+                pages.len() - 1
+            }
+        };
+        let r = rect.unwrap_or_default();
+        let look = options.appearance.as_ref().filter(|_| rect.is_some());
+        let size_key = (look.is_some(), r.width().to_bits(), r.height().to_bits());
+        let appearance = match appearances.get(&size_key) {
+            Some(&id) => id,
+            None => {
+                let stream = match look {
+                    Some(look) => appearance::build(update, r, look, lines.clone(), &mut image),
+                    None => empty_appearance(r),
+                };
+                let id = update.add(stream);
+                appearances.insert(size_key, id);
+                id
+            }
+        };
+        let mut widget = widget_dict(pages[slot].2, r, appearance);
+        widget.insert(key("Parent"), Object::Reference(field_id));
+        let widget_id = update.add(Object::Dictionary(widget));
+        pages[slot].3.push(widget_id);
+        kids.push(Object::Reference(widget_id));
+    }
+    let mut field = Dict::new();
+    field.insert(key("FT"), name("Sig"));
+    field.insert(key("T"), text_string(field_name));
+    field.insert(key("V"), Object::Reference(sig_id));
+    field.insert(key("Kids"), Object::Array(kids));
+    update.set(field_id, Object::Dictionary(field));
+    for (_, page, page_id, widgets) in &pages {
+        add_to_page(doc, update, page, *page_id, widgets);
+    }
+    Ok(field_id)
+}
+
+/// Adds widgets to the page's `/Annots`, rewriting only what holds them:
 /// the annotation array object if indirect, otherwise the page dictionary.
 fn add_to_page<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
     page: &Page<'a>,
     page_id: ObjId,
-    field: ObjId,
+    widgets: &[ObjId],
 ) {
+    let new = widgets.iter().map(|&w| Object::Reference(w));
     let annots = page.dict().get("Annots");
     if let Some(Object::Reference(array_id)) = annots {
         if let Ok(Object::Array(mut items)) = doc.deref(&Object::Reference(*array_id)) {
-            items.push(Object::Reference(field));
+            items.extend(new);
             update.set(*array_id, Object::Array(items));
             return;
         }
@@ -339,7 +437,7 @@ fn add_to_page<'a>(
         Some(Object::Array(items)) => items.clone(),
         _ => Vec::new(),
     };
-    items.push(Object::Reference(field));
+    items.extend(new);
     let mut dict = page.dict().clone();
     dict.insert(key("Annots"), Object::Array(items));
     update.set(page_id, Object::Dictionary(dict));

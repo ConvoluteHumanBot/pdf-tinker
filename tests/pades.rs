@@ -585,6 +585,98 @@ fn visible_appearance_with_text_and_image() {
 }
 
 #[test]
+fn one_signature_with_several_widgets_verifies() {
+    let pki = Pki::new();
+    let (key, chain) = pki.p256_signer(2, 10, "CN=Alice");
+    let signer = CmsSigner::new(key, chain).unwrap();
+    let r = Rect::new(300.0, 50.0, 550.0, 110.0);
+    let options = options()
+        .with_rect(r)
+        .with_appearance(Appearance::default().with_image(JpegImage::from_bytes(tiny_jpeg()).unwrap()))
+        .with_additional_widget(0, Rect::new(300.0, 150.0, 550.0, 210.0))
+        .with_additional_widget(0, Rect::new(50.0, 50.0, 200.0, 90.0));
+    let base = contract();
+    let signed = pades::sign(&Document::parse(&base).unwrap(), &options, &signer).unwrap();
+    let doc = Document::parse(&signed).unwrap();
+    let results = doc.verify_signatures().unwrap();
+    assert_eq!(results.len(), 1, "one field, one signature");
+    assert!(results[0].1.is_intact(), "{:?}", results[0].1);
+    let annots = doc.deref(doc.page(0).unwrap().dict().get("Annots").unwrap()).unwrap();
+    assert_eq!(annots.as_array().unwrap().len(), 3);
+}
+
+/// Three signatures (two signers, SHA-256 and SHA-384) with fixed times and
+/// field names: deterministic, so outputs can be compared byte for byte.
+fn many_signatures(pki: &Pki) -> (CmsSigner, CmsSigner, Vec<SignOptions>) {
+    let (a_key, a_chain) = pki.p256_signer(2, 10, "CN=Alice");
+    let (b_key, b_chain) = pki.p256_signer(4, 14, "CN=Bob");
+    let alice = CmsSigner::new(a_key, a_chain).unwrap();
+    let bob = CmsSigner::new(b_key, b_chain)
+        .unwrap()
+        .with_digest(DigestAlgorithm::Sha384);
+    let at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let opts = ["A1", "B1", "A2"]
+        .map(|n| options().with_field_name(n).with_signing_time(at))
+        .to_vec();
+    (alice, bob, opts)
+}
+
+#[test]
+fn sign_many_matches_repeated_signing() {
+    let pki = Pki::new();
+    let (alice, bob, opts) = many_signatures(&pki);
+    for base in [
+        contract(),
+        text_document(&["BT /F1 12 Tf 72 720 Td (x) Tj ET"]).build_compressed(),
+    ] {
+        let doc = Document::parse(&base).unwrap();
+        let many = pades::sign_many(
+            &doc,
+            &[
+                (opts[0].clone(), &alice),
+                (opts[1].clone(), &bob),
+                (opts[2].clone(), &alice),
+            ],
+        )
+        .unwrap();
+
+        // The same three signatures, one call (and one full hash) each.
+        let one = pades::sign(&doc, &opts[0], &alice).unwrap();
+        let two = pades::sign(&Document::parse(&one).unwrap(), &opts[1], &bob).unwrap();
+        let three = pades::sign(&Document::parse(&two).unwrap(), &opts[2], &alice).unwrap();
+        assert!(
+            many == three,
+            "sign_many must equal repeated sign (lengths {} / {})",
+            many.len(),
+            three.len()
+        );
+
+        let doc = Document::parse(&many).unwrap();
+        let results = doc.verify_signatures().unwrap();
+        let names: Vec<&str> = results.iter().map(|(i, _)| i.field_name.as_str()).collect();
+        assert_eq!(names, ["A1", "B1", "A2"]);
+        for (info, report) in &results {
+            assert!(report.is_intact(), "{}: {report:?}", info.field_name);
+        }
+        assert_eq!(results[0].1.coverage, Coverage::Revision { end: one.len() });
+        assert_eq!(results[1].1.coverage, Coverage::Revision { end: two.len() });
+        assert_eq!(results[2].1.coverage, Coverage::WholeDocument);
+    }
+}
+
+#[test]
+fn sign_many_needs_at_least_one_signature() {
+    let doc_bytes = contract();
+    let doc = Document::parse(&doc_bytes).unwrap();
+    assert!(matches!(pades::sign_many(&doc, &[]), Err(Error::InvalidInput(_))));
+    // An error in a later signature is reported (here: a duplicate field name).
+    let pki = Pki::new();
+    let (alice, _, opts) = many_signatures(&pki);
+    let err = pades::sign_many(&doc, &[(opts[0].clone(), &alice), (opts[0].clone(), &alice)]).unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+}
+
+#[test]
 fn certification_signature() {
     let pki = Pki::new();
     let (key, chain) = pki.p256_signer(2, 10, "CN=Author");
@@ -672,6 +764,30 @@ fn write_samples_for_external_validation() {
         pades::sign(&doc, &visible, &signer(false)).unwrap(),
     )
     .unwrap();
+    let widgets = visible
+        .clone()
+        .with_additional_widget(0, Rect::new(300.0, 150.0, 550.0, 210.0))
+        .with_additional_widget(0, Rect::new(50.0, 50.0, 200.0, 90.0));
+    std::fs::write(
+        dir.join("widgets.pdf"),
+        pades::sign(&doc, &widgets, &signer(false)).unwrap(),
+    )
+    .unwrap();
+    let (bob_key, bob_chain) = pki.p256_signer(4, 14, "CN=Bob,O=pdfrs");
+    let bob = CmsSigner::new(bob_key, bob_chain)
+        .unwrap()
+        .with_digest(DigestAlgorithm::Sha384);
+    let alice = signer(true);
+    let many = pades::sign_many(
+        &doc,
+        &[
+            (options().with_field_name("Alice"), &alice),
+            (options().with_field_name("Bob"), &bob),
+            (options().with_field_name("Alice2"), &alice),
+        ],
+    )
+    .unwrap();
+    std::fs::write(dir.join("many.pdf"), many).unwrap();
 }
 
 // ------------------------------------------------------------- PKCS#11

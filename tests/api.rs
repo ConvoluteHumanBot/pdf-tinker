@@ -159,7 +159,11 @@ fn writing_and_signing_api() {
         .with_reason("r")
         .with_location("l")
         .with_contact_info("c")
-        .with_signing_time(std::time::UNIX_EPOCH);
+        .with_signing_time(std::time::UNIX_EPOCH)
+        .with_additional_widget(0, Rect::new(0.0, 0.0, 2.0, 2.0));
+    let _: &Vec<pdfrs::sign::Widget> = &options.additional_widgets;
+    let w = pdfrs::sign::Widget::new(0, Rect::new(0.0, 0.0, 1.0, 1.0));
+    let _: (usize, Rect) = (w.page, w.rect);
     let prepared: PreparedSignature<'_> = pdfrs::sign::prepare(&doc, &options).unwrap();
     let data: SignedData<'_> = prepared.signed_data();
     let (_parts, _len, _empty, _vec): (&[&[u8]], usize, bool, Vec<u8>) =

@@ -40,6 +40,14 @@ fn exercise(data: &[u8]) {
             let reread = Document::parse(&signed).expect("signed output parses");
             let _ = reread.signatures();
         }
+        let widgets = options
+            .clone()
+            .with_additional_widget(0, pdfrs::Rect::new(0.0, 0.0, 9.0, 9.0));
+        if let Ok(prepared) = pdfrs::sign::prepare(&doc, &widgets) {
+            let signed = prepared.embed(&[1]).expect("fits the reserved space");
+            let reread = Document::parse(&signed).expect("signed output with widgets parses");
+            let _ = reread.signatures();
+        }
         #[cfg(feature = "pades")]
         {
             // Verification must cope with any (corrupted) signature value.

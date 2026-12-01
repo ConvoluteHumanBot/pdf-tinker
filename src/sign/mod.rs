@@ -210,6 +210,29 @@ pub struct SignOptions {
     /// Makes this a certification signature with the given permissions.
     /// Default: `None` (approval signature).
     pub certification: Option<DocMdpPermissions>,
+    /// More places where the same signature is shown, besides
+    /// [`SignOptions::page`] / [`SignOptions::rect`]. The document is signed
+    /// once; the field gets one widget annotation per place, each with its
+    /// own appearance. Much cheaper than signing once per appearance.
+    /// Default: none.
+    pub additional_widgets: Vec<Widget>,
+}
+
+/// A place where a signature is shown: a widget annotation on a page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct Widget {
+    /// Zero-based page index.
+    pub page: usize,
+    /// Rectangle in default user space.
+    pub rect: Rect,
+}
+
+impl Widget {
+    /// A widget on `page` (zero-based) at `rect`.
+    pub fn new(page: usize, rect: Rect) -> Self {
+        Widget { page, rect }
+    }
 }
 
 impl SignOptions {
@@ -282,6 +305,14 @@ impl SignOptions {
     /// Sets [`SignOptions::certification`].
     pub fn with_certification(mut self, permissions: DocMdpPermissions) -> Self {
         self.certification = Some(permissions);
+        self
+    }
+
+    /// Adds a place where the signature is also shown (see
+    /// [`SignOptions::additional_widgets`]). It uses the same
+    /// [`SignOptions::appearance`], sized to `rect`.
+    pub fn with_additional_widget(mut self, page: usize, rect: Rect) -> Self {
+        self.additional_widgets.push(Widget::new(page, rect));
         self
     }
 }

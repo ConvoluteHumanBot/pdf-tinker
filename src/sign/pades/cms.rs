@@ -323,11 +323,23 @@ impl RawSigner for SizeProbe {
     }
 }
 
+impl CmsSigner {
+    /// The digest algorithm of the document hash.
+    pub(crate) fn digest_algorithm(&self) -> DigestAlgorithm {
+        self.digest
+    }
+
+    /// Signs an already computed document digest (made with
+    /// [`CmsSigner::digest_algorithm`]).
+    pub(crate) fn sign_digest(&self, digest: &[u8]) -> Result<Vec<u8>> {
+        let extra = self.signed_attributes()?;
+        self.build(self.key.as_ref(), digest, extra, self.timestamp.as_deref())
+    }
+}
+
 impl Signer for CmsSigner {
     fn sign(&self, data: &PdfSignedData<'_>) -> Result<Vec<u8>> {
-        let digest = self.digest.digest(data.parts());
-        let extra = self.signed_attributes()?;
-        self.build(self.key.as_ref(), &digest, extra, self.timestamp.as_deref())
+        self.sign_digest(&self.digest.digest(data.parts()))
     }
 
     fn estimated_size(&self) -> Option<usize> {

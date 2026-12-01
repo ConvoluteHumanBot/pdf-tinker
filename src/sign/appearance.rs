@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::geom::Rect;
-use crate::object::{Dict, Name, Object, PdfString, Stream};
+use crate::object::{Dict, Name, ObjId, Object, PdfString, Stream};
 use crate::write::{IncrementalUpdate, name, write_object};
 
 /// How a visible signature looks. Used when [`SignOptions::rect`](super::SignOptions::rect)
@@ -146,13 +146,15 @@ fn win_ansi(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Builds the appearance stream for a widget of size `rect`, adding the
-/// image object to `update` if needed.
+/// Builds the appearance stream for a widget of size `rect`. The image
+/// object is added to `update` the first time and then reused through
+/// `image_id` (several widgets share one copy of the image).
 pub(crate) fn build<'a>(
     update: &mut IncrementalUpdate<'_, 'a>,
     rect: Rect,
     appearance: &Appearance,
     default_lines: Vec<String>,
+    image_id: &mut Option<ObjId>,
 ) -> Object<'a> {
     let (w, h) = (rect.width(), rect.height());
     let lines = appearance.text.clone().unwrap_or(default_lines);
@@ -162,7 +164,7 @@ pub(crate) fn build<'a>(
     let mut text_x = margin;
 
     if let Some(image) = &appearance.image {
-        let image_id = update.add(image.xobject());
+        let image_id = *image_id.get_or_insert_with(|| update.add(image.xobject()));
         let mut xobjects = Dict::new();
         xobjects.insert(key("Im1"), Object::Reference(image_id));
         resources.insert(key("XObject"), Object::Dictionary(xobjects));

@@ -157,7 +157,7 @@ Next (see the README roadmap):
   - **Never modify the original bytes.** Updates only append.
   - **The new xref section matches the kind of the newest one.**
   - **Repaired documents are refused.**
-  - **Only these objects are touched:** the target page (or its `/Annots` array), the AcroForm (or its `/Fields` array) and the catalog (only when the AcroForm is created or direct).
+  - **Only these objects are touched:** the target page(s) (or their `/Annots` arrays; each page once, however many widgets it gets), the AcroForm (or its `/Fields` array) and the catalog (only when the AcroForm is created or direct).
   - **Checked on the corpus** (`corpus_documents_can_be_signed`: signs every document and checks parse, original-bytes prefix, whole-file coverage and unchanged text) and against MuPDF and pypdf (all corpus documents open without repair or warnings).
 - [x] Signing backend (feature `pades`, approved 2026-12-01): RustCrypto pure-Rust crates, chosen because the machine has no usable C toolchain for ring/aws-lc/openssl and for safety. These are the stable generation (`cms` 0.2, `der` 0.7, `x509-cert` 0.2, `rsa` 0.9, `p256`/`p384` 0.13, `sha2` 0.10); migrate when `cms` 0.3 is final.
   - **Signing:** PAdES B-B/B-T/B-LT/B-LTA, PKCS#7.
@@ -172,6 +172,8 @@ Next (see the README roadmap):
   - [x] No copy of the original while signing: `IncrementalUpdate::write_appended` writes only the new revision (absolute offsets); `PreparedSignature<'a>` borrows the original and owns the revision; `SignedData::parts()` (original + the revision's two pieces around the placeholder) replaced `ranges()`. `embed` assembles the whole file once; `embed_appended` / `sign_appended` / `pades::sign_appended` return only the revision. 52 MB PDF: appended output 55 MB peak / 14 ms vs 106 MB / 33 ms for the whole document.
   - [x] RSA signs the hash with the borrowed key (`RsaPrivateKey::sign` + `Pkcs1v15Sign`) instead of cloning the key per signature: no measurable gain (the clone was ~µs), simpler code; output byte-identical (test against the `rsa` reference signer).
   - [x] ECDSA P-256 recommended (docs, README) when users control the key: key op ~0.09 ms vs ~0.8 ms for RSA-2048. The algorithm is the user's certificate's, never chosen by pdfrs. pdf-bench runs both (`--key p256`). OpenPDF's ECDSA output labels the algorithm with id-ecPublicKey (pyHanko rejects it; the value is correct).
+  - [x] One signature, many appearances: `SignOptions::additional_widgets` / `with_additional_widget(page, rect)`. With extras the field is a separate dictionary (`/FT /Sig /T /V /Kids`) and each widget has `/Parent`; without extras the merged field+widget output is byte-identical to before (checked on the corpus). Image and same-size appearance streams are shared. Rejected for document timestamps. 50 appearances: ~50× faster than 50 signatures.
+  - [x] Several signatures in one go: `pades::sign_many(doc, &[(options, &signer)])`. Keeps one running `Hasher` per digest algorithm over the bytes already final (each new revision is prepared on a re-parsed buffer, then appended); each signature hashes only its own revision on a clone of that state and is signed with `CmsSigner::sign_digest`. Output is byte-identical to repeated `pades::sign` (test with deterministic P-256 signatures). 10 signatures on 52 MB: 48 ms vs 378 ms.
 - [ ] Later: certificate trust validation (chains, OCSP/CRL checking), FieldMDP, RSASSA-PSS, PKCS#12.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets

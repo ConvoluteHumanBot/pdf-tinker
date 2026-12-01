@@ -126,6 +126,116 @@ fn structure_of_the_new_revision() {
     assert_eq!(sigs[0].sub_filter.as_deref(), Some("ETSI.CAdES.detached"));
 }
 
+/// A JPEG header (SOF0, `w`x`h`, grey): enough for `JpegImage`.
+fn jpeg(w: u16, h: u16) -> Vec<u8> {
+    let mut d = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8];
+    d.extend_from_slice(&h.to_be_bytes());
+    d.extend_from_slice(&w.to_be_bytes());
+    d.extend_from_slice(&[1, 1, 0x11, 0, 0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9]);
+    d
+}
+
+fn count(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+#[test]
+fn one_signature_shown_in_several_places() {
+    let base = text_document(&[
+        "BT /F1 12 Tf 72 720 Td (Page one) Tj ET",
+        "BT /F1 12 Tf 72 720 Td (two) Tj ET",
+    ])
+    .build();
+    let r = Rect::new(72.0, 72.0, 272.0, 122.0);
+    let options = options()
+        .with_field_name("Initials")
+        .with_rect(r)
+        .with_appearance(sign::Appearance::default().with_image(sign::JpegImage::from_bytes(jpeg(64, 32)).unwrap()))
+        .with_additional_widget(1, r)
+        .with_additional_widget(1, Rect::new(300.0, 72.0, 400.0, 122.0))
+        .with_additional_widget(0, Rect::new(300.0, 700.0, 500.0, 750.0));
+    assert_eq!(options.additional_widgets.len(), 3);
+    assert_eq!(options.additional_widgets[0], sign::Widget::new(1, r));
+    let signed = sign_pdf(&base, &options);
+    assert!(signed.starts_with(&base));
+    let doc = Document::parse(&signed).unwrap();
+    assert!(!doc.is_repaired());
+
+    // One signature, covering the whole file, signed once.
+    let sigs = doc.signatures().unwrap();
+    assert_eq!(sigs.len(), 1);
+    let s = &sigs[0];
+    assert_eq!(
+        (s.field_name.as_str(), s.coverage),
+        ("Initials", Coverage::WholeDocument)
+    );
+    let [first, second] = s.signed_ranges(&signed).unwrap();
+    let expected = fake_signature(&SignedData::from_ranges(first, second)).unwrap();
+    assert_eq!(&s.contents[..expected.len()], &expected[..]);
+
+    // The field holds the signature and four widgets in /Kids.
+    let form = doc
+        .resolve_dict(doc.catalog().unwrap().get("AcroForm").unwrap())
+        .unwrap();
+    let fields = doc.deref(form.get("Fields").unwrap()).unwrap();
+    assert_eq!(fields.as_array().unwrap().len(), 1);
+    let field_ref = fields.as_array().unwrap()[0].clone();
+    let field = doc.resolve_dict(&field_ref).unwrap();
+    assert_eq!(field.get_name("FT"), Some(&b"Sig"[..]));
+    assert!(field.contains_key("V") && !field.contains_key("Rect"));
+    let kids = doc.deref(field.get("Kids").unwrap()).unwrap();
+    let kids: Vec<_> = kids
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| doc.resolve_dict(k).unwrap())
+        .collect();
+    assert_eq!(kids.len(), 4);
+    let page_ids = [doc.page(0).unwrap().id().unwrap(), doc.page(1).unwrap().id().unwrap()];
+    for (kid, page) in kids.iter().zip([0, 1, 1, 0]) {
+        assert_eq!(kid.get_name("Subtype"), Some(&b"Widget"[..]));
+        assert_eq!(kid.get("Parent"), Some(&field_ref));
+        assert_eq!(kid.get("P"), Some(&Object::Reference(page_ids[page])));
+        assert!(!kid.contains_key("T"), "widgets, not child fields");
+    }
+    // Same-size widgets share an appearance stream; the image is written once.
+    let ap = |i: usize| doc.resolve_dict(kids[i].get("AP").unwrap()).unwrap().get("N").cloned();
+    assert_eq!(ap(0), ap(1));
+    assert_ne!(ap(0), ap(2));
+    assert_eq!(count(&signed[base.len()..], b"/DCTDecode"), 1);
+
+    // Each page lists its own widgets.
+    for (page, n) in [(0, 2), (1, 2)] {
+        let annots = doc
+            .deref(doc.page(page).unwrap().dict().get("Annots").unwrap())
+            .unwrap();
+        assert_eq!(annots.as_array().unwrap().len(), n, "page {page}");
+    }
+    assert_eq!(
+        doc.extract_text().unwrap(),
+        Document::parse(&base).unwrap().extract_text().unwrap()
+    );
+}
+
+#[test]
+fn additional_widgets_errors() {
+    let base = single_page("");
+    let doc = Document::parse(&base).unwrap();
+    let r = Rect::new(0.0, 0.0, 10.0, 10.0);
+    assert!(matches!(
+        sign::prepare(&doc, &options().with_additional_widget(3, r)),
+        Err(Error::PageOutOfRange { .. })
+    ));
+    let timestamp = options()
+        .with_sub_filter(SubFilter::EtsiRfc3161)
+        .with_additional_widget(0, r);
+    assert!(matches!(sign::prepare(&doc, &timestamp), Err(Error::InvalidInput(_))));
+    // An invisible first widget plus visible extras is fine.
+    let signed = sign_pdf(&base, &options().with_additional_widget(0, r));
+    let doc = Document::parse(&signed).unwrap();
+    assert_eq!(doc.signatures().unwrap()[0].coverage, Coverage::WholeDocument);
+}
+
 #[test]
 fn second_signature_keeps_the_first_valid() {
     let base = single_page("BT /F1 12 Tf 72 720 Td (Twice) Tj ET");

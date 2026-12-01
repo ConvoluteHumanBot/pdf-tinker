@@ -71,17 +71,47 @@ impl DigestAlgorithm {
 
     /// Digest of the concatenation of `parts`.
     pub(crate) fn digest(self, parts: &[&[u8]]) -> Vec<u8> {
-        fn run<D: Digest>(parts: &[&[u8]]) -> Vec<u8> {
-            let mut h = D::new();
-            for p in parts {
-                h.update(p);
-            }
-            h.finalize().to_vec()
+        let mut h = self.hasher();
+        for p in parts {
+            h.update(p);
         }
+        h.finalize()
+    }
+
+    /// An incremental hasher for this algorithm.
+    pub(crate) fn hasher(self) -> Hasher {
         match self {
-            DigestAlgorithm::Sha256 => run::<sha2::Sha256>(parts),
-            DigestAlgorithm::Sha384 => run::<sha2::Sha384>(parts),
-            DigestAlgorithm::Sha512 => run::<sha2::Sha512>(parts),
+            DigestAlgorithm::Sha256 => Hasher::Sha256(sha2::Sha256::new()),
+            DigestAlgorithm::Sha384 => Hasher::Sha384(sha2::Sha384::new()),
+            DigestAlgorithm::Sha512 => Hasher::Sha512(sha2::Sha512::new()),
+        }
+    }
+}
+
+/// A running digest. Cloning it captures the state after the bytes hashed so
+/// far, so a common prefix is hashed only once (see
+/// [`sign_many`](super::sign_many)).
+#[derive(Clone)]
+pub(crate) enum Hasher {
+    Sha256(sha2::Sha256),
+    Sha384(sha2::Sha384),
+    Sha512(sha2::Sha512),
+}
+
+impl Hasher {
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        match self {
+            Hasher::Sha256(h) => h.update(data),
+            Hasher::Sha384(h) => h.update(data),
+            Hasher::Sha512(h) => h.update(data),
+        }
+    }
+
+    pub(crate) fn finalize(self) -> Vec<u8> {
+        match self {
+            Hasher::Sha256(h) => h.finalize().to_vec(),
+            Hasher::Sha384(h) => h.finalize().to_vec(),
+            Hasher::Sha512(h) => h.finalize().to_vec(),
         }
     }
 }
