@@ -9,6 +9,11 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# NOTE: this repository uses SHA-256 object hashes. actions/checkout always
+# creates a SHA-1 repository and fails with "couldn't find remote ref", so
+# every job checks out with plain git instead (same step copied in each job,
+# since a local composite action would itself need a checkout first).
+
 jobs:
   test:
     name: Test (${{ matrix.os }})
@@ -18,7 +23,17 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraHeader="Authorization: basic $auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='Checked out %H'
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all-targets
       - run: cargo test --doc
@@ -28,7 +43,16 @@ jobs:
     name: Minimum supported Rust version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraHeader="Authorization: basic $auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@1.85
       - run: cargo build --lib
 
@@ -36,12 +60,22 @@ jobs:
     name: Format and Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraHeader="Authorization: basic $auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --no-default-features --all-targets -- -D warnings
       - run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -51,11 +85,24 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Checkout PR and base branch (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          checkout() { # <dir> <ref>
+            git init --object-format=sha256 -q "$1"
+            git -C "$1" remote add origin "${{ github.server_url }}/${{ github.repository }}"
+            git -C "$1" -c http.extraHeader="Authorization: basic $auth" fetch -q --depth=1 origin "$2"
+            git -C "$1" checkout -q --detach FETCH_HEAD
+          }
+          checkout . "${{ github.sha }}"
+          checkout "$RUNNER_TEMP/baseline" "${{ github.base_ref }}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-semver-checks
       # Compares the public API against the base branch and fails on
       # breaking changes that are not reflected in the version number.
-      - run: cargo semver-checks --baseline-rev origin/${{ github.base_ref }}
+      # (--baseline-root avoids cargo-semver-checks' own git checkout,
+      # which does not support SHA-256 repositories.)
+      - run: cargo semver-checks --baseline-root "$RUNNER_TEMP/baseline"
