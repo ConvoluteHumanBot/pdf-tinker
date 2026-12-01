@@ -8,13 +8,29 @@
 //! **Scope: page content only.** Form fields (AcroForm widgets, including
 //! their values and appearance streams) and all other annotations are
 //! deliberately *never* inspected. This is a design decision, not a missing
-//! feature, and it applies to future text location/search as well.
+//! feature, and it applies to text location and search as well.
 //!
 //! Glyphs reported by the content interpreter are grouped into
 //! [`TextSpan`]s (runs of glyphs on one baseline without visual gaps), then
 //! arranged into lines according to [`ReadingOrder`].
+//!
+//! For location, [`TextExtractor::page_glyphs`] lists glyphs with their
+//! boxes, and [`TextExtractor::search`] finds text with one rectangle per
+//! line of each match:
+//!
+//! ```no_run
+//! # let bytes = std::fs::read("document.pdf")?;
+//! let doc = pdfrs::Document::parse(&bytes)?;
+//! for m in doc.search("total amount")? {
+//!     println!("page {}: {:?} at {:?}", m.page, m.text, m.bbox);
+//! }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 mod layout;
+mod search;
+
+pub use search::{SearchOptions, TextGlyph, TextMatch};
 
 use crate::content::{ContentSink, FontCache, GlyphInfo, Interpreter};
 use crate::document::Document;
@@ -133,7 +149,8 @@ impl<'d, 'a> TextExtractor<'d, 'a> {
     /// Text spans of a page, in the order they were drawn.
     pub fn page_spans(&mut self, index: usize) -> Result<Vec<TextSpan>> {
         Ok(self
-            .collect(index)?
+            .collect(index, false)?
+            .spans
             .into_iter()
             .map(layout::RawSpan::into_span)
             .collect())
@@ -141,8 +158,61 @@ impl<'d, 'a> TextExtractor<'d, 'a> {
 
     /// Plain text of a page.
     pub fn page_text(&mut self, index: usize) -> Result<String> {
-        let spans = self.collect(index)?;
-        Ok(layout::arrange(spans, &self.options))
+        let collected = self.collect(index, false)?;
+        Ok(layout::arrange(collected.spans, &self.options))
+    }
+
+    /// Glyphs of a page with their locations, in the order they were drawn.
+    ///
+    /// Only glyphs that carry text are reported: glyphs without a Unicode
+    /// mapping, and whitespace-only runs, are left out. The same
+    /// [`TextOptions`] filters apply as for text extraction (e.g. invisible
+    /// text).
+    pub fn page_glyphs(&mut self, index: usize) -> Result<Vec<TextGlyph>> {
+        let collected = self.collect(index, true)?;
+        let mut out = Vec::new();
+        for span in &collected.spans {
+            let mut current: Option<(u32, String)> = None;
+            for (c, &gid) in span.text.chars().zip(&span.char_glyphs) {
+                match &mut current {
+                    Some((id, text)) if *id == gid => text.push(c),
+                    _ => {
+                        if let Some((id, text)) = current.take() {
+                            out.extend(collected.glyphs.get(id as usize).map(|g| TextGlyph::new(text, g)));
+                        }
+                        current = Some((gid, c.to_string()));
+                    }
+                }
+            }
+            if let Some((id, text)) = current {
+                out.extend(collected.glyphs.get(id as usize).map(|g| TextGlyph::new(text, g)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Finds `query` on one page. Matches are returned in reading order,
+    /// each with one rectangle per line it spans.
+    ///
+    /// Search runs on the same text [`TextExtractor::page_text`] returns, so
+    /// it follows the extractor's [`TextOptions`] (reading order, invisible
+    /// text). See [`SearchOptions`] for matching rules.
+    pub fn search_page(&mut self, index: usize, query: &str, options: &SearchOptions) -> Result<Vec<TextMatch>> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let collected = self.collect(index, true)?;
+        let laid = layout::arrange_tracked(collected.spans, &self.options, true);
+        Ok(search::search_laid(index, &laid, &collected.glyphs, query, options))
+    }
+
+    /// Finds `query` on every page, in page order.
+    pub fn search(&mut self, query: &str, options: &SearchOptions) -> Result<Vec<TextMatch>> {
+        let mut all = Vec::new();
+        for i in 0..self.doc.page_count()? {
+            all.extend(self.search_page(i, query, options)?);
+        }
+        Ok(all)
     }
 
     /// Plain text of the whole document, pages separated by [`PAGE_SEPARATOR`].
@@ -158,10 +228,12 @@ impl<'d, 'a> TextExtractor<'d, 'a> {
         Ok(out)
     }
 
-    fn collect(&mut self, index: usize) -> Result<Vec<layout::RawSpan>> {
+    /// Runs the page content through the span collector. `locate` also
+    /// records glyph geometry (needed by search and glyph listing only).
+    fn collect(&mut self, index: usize, locate: bool) -> Result<layout::Collected> {
         let page = self.doc.page(index)?;
         let content = self.doc.page_content(&page)?;
-        let mut collector = layout::SpanCollector::new(&self.options);
+        let mut collector = layout::SpanCollector::new(&self.options, locate);
         Interpreter::new(self.doc, &mut self.fonts, &mut collector).run(&content, page.resources());
         Ok(collector.finish())
     }
@@ -185,5 +257,12 @@ impl Document<'_> {
     /// Extracts the text of one page with default options.
     pub fn extract_page_text(&self, index: usize) -> Result<String> {
         TextExtractor::new(self).page_text(index)
+    }
+
+    /// Finds `query` in the whole document (case-insensitive), returning
+    /// every match with its page and location. Use [`TextExtractor::search`]
+    /// for options.
+    pub fn search(&self, query: &str) -> Result<Vec<TextMatch>> {
+        TextExtractor::new(self).search(query, &SearchOptions::default())
     }
 }

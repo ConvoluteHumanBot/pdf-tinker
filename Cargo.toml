@@ -54,6 +54,10 @@ required-features = ["text"]
 name = "text_extraction"
 required-features = ["text"]
 
+[[test]]
+name = "text_search"
+required-features = ["text"]
+
 [[example]]
 name = "extract"
 required-features = ["text"]

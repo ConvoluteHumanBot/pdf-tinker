@@ -28,6 +28,9 @@ fn exercise(data: &[u8]) {
     let options = ParseOptions::default().with_max_decoded_stream_size(1 << 22);
     if let Ok(doc) = Document::parse_with(data, options) {
         let _ = doc.extract_text();
+        let mut extractor = pdfrs::text::TextExtractor::new(&doc);
+        let _ = extractor.search("o", &pdfrs::text::SearchOptions::default());
+        let _ = extractor.page_glyphs(0);
         if let Ok(n) = doc.page_count() {
             for i in 0..n.min(4) {
                 if let Ok(page) = doc.page(i) {

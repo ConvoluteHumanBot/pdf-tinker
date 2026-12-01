@@ -57,7 +57,9 @@ src/
 │                     program.rs + sfnt.rs (TrueType/OpenType cmap+post) + cff.rs (charset, built-in
 │                     encoding) + type1.rs (cleartext built-in encoding): Unicode fallback for fonts
 │                     without ToUnicode (composite and simple); bytes.rs = bounds-checked readers
-└── text/             TextExtractor, TextOptions, TextSpan; layout.rs = glyphs -> spans -> lines
+└── text/             TextExtractor, TextOptions, TextSpan; layout.rs = glyphs -> spans -> lines (optionally
+                      tracking the glyph behind every character); search.rs = SearchOptions, TextMatch,
+                      TextGlyph, normalisation + matching
 ```
 
 Key flows:
@@ -119,7 +121,8 @@ Next (see the README roadmap):
 - [x] Embedded font programs as Unicode fallback for composite fonts without ToUnicode (TrueType/OpenType `cmap` formats 0/4/6/12 + `post` names, CFF charsets; `CIDToGIDMap`)
 - [ ] Populate `tests/corpus/` with more real-world PDFs and tune layout heuristics (`text/layout.rs`: `word_gap`, line tolerance 0.5×size, span join 0.3×size). The first 14 private documents agree with OpenPDF or pypdf on every page-content character; remaining MuPDF differences come from form fields (out of scope).
 - [x] Font-program fallback for *simple* fonts (`font::apply_font_program`): Type 1 / CFF built-in encodings, symbolic TrueType via the (3,0)/(1,0) cmap + Unicode cmap / `post` names, unknown `/Differences` names. Precedence per ISO 32000-1 9.6.6; the program is decoded only when it can matter. Never read the Mac (1,0) cmap back to get Unicode for simple fonts: it just reinterprets the code as Mac Roman (a corpus regression caught this, `…` became `Ö`).
-- [ ] Text location/search API (glyph-level positions)
+- [x] Text location/search API: `TextExtractor::page_glyphs`, `search_page`, `search`, `Document::search`. Search runs on exactly the text `page_text` returns (`layout::arrange_tracked`, the single layout path). Location tracking is off for plain extraction (no speed cost). Invariant checked on the corpus: sampled words of each page are found on that page (`corpus_search_finds_extracted_words`).
+- [ ] Search refinements: font-descriptor ascent/descent for boxes, de-hyphenation, accent-insensitive option, per-page index for many queries (each `search_page` call re-interprets the page today)
 - [ ] Encryption (`crypto` feature): RC4, AES-128/256
 - [ ] Incremental signing strategy (AcroForm only, ByteRange hashing, CMS/PAdES)
 - [ ] Owned object model + writer for editing

@@ -41,6 +41,12 @@ let mut extractor = TextExtractor::with_options(
 for span in extractor.page_spans(0)? {
     println!("{:?} {}", span.bbox, span.text);
 }
+
+// Search: every match with its page and location (one rect per line).
+use pdfrs::text::SearchOptions;
+for m in extractor.search("total amount", &SearchOptions::default().with_whole_word(true))? {
+    println!("page {}: {:?} at {:?}", m.page, m.text, m.rects);
+}
 ```
 
 From the command line:
@@ -88,6 +94,8 @@ cargo run --release --example extract -- file.pdf --stream-order
 | Form XObjects (nested, recursion-safe), inline images skipped correctly | ✅ |
 | Invisible text (OCR layers): included or excluded by option | ✅ |
 | Positioned spans with bounding boxes | ✅ |
+| Text location: glyphs with bounding boxes | ✅ |
+| Search with match locations (one rectangle per line; case-insensitive or exact, whole words, phrases across line breaks, ligatures match their letters) | ✅ |
 | Form fields (AcroForm) and annotations | 🚫 out of scope by design: extraction reads only the page content |
 | CID fonts with **no** `ToUnicode`: text recovered from the embedded font program (TrueType/OpenType `cmap` and `post` tables, CFF charset), honouring `CIDToGIDMap` | ✅ |
 | Simple fonts with **no** `ToUnicode`: built-in encodings of embedded Type 1 / CFF programs, symbolic TrueType via the symbol `cmap` + glyph names, unknown `/Differences` names resolved through the font | ✅ |
@@ -101,7 +109,7 @@ The next milestones, roughly in order:
 
 1. **Real-world validation.** Fill `tests/corpus/` with PDFs from many producers (Word, LaTeX, browsers, scanners with OCR, Acrobat) and refine the layout heuristics against them. *(Started: the first 14 documents agree with at least one reference library on every page-content character.)*
 2. ~~**TrueType / CFF / Type 1 character tables.**~~ Done: fonts without `ToUnicode` (composite and simple) fall back to the embedded font program.
-3. **Text location / search API.** Glyph-level positions, search with match bounding boxes.
+3. ~~**Text location / search API.**~~ Done: `page_glyphs`, `search` / `search_page` with per-line rectangles. *Next refinements:* real ascent/descent from font descriptors (boxes currently use 0.8 / 0.2 of the font size), de-hyphenation across line breaks, accent-insensitive matching, and an index for running many queries on the same page.
 4. **Encryption.** Standard security handler (RC4, AES-128/256) behind a `crypto` feature with external crypto crates.
 5. **Incremental signing.** A strategy that reads only the AcroForm, appends the signature field and a new xref section, and hashes the `/ByteRange` straight from the input buffer (CMS/PAdES through external crates, PKCS#11 for HSMs).
 6. **Editing.** An owned, mutable object model and a writer (full rewrite and incremental save).

@@ -69,3 +69,50 @@ fn corpus_matches_expected_text() {
     }
     assert!(failures.is_empty(), "corpus regressions:\n{}", failures.join("\n"));
 }
+
+/// Invariant over real documents: words of a page's extracted text can be
+/// found by search on that page, with a non-empty box. Failure messages
+/// report positions only, never document text (the corpus may be private).
+#[test]
+fn corpus_search_finds_extracted_words() {
+    use pdfrs::text::{SearchOptions, TextExtractor};
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("corpus");
+    let mut entries = pdfs_in(&dir);
+    entries.extend(pdfs_in(&dir.join("private")));
+    entries.sort();
+
+    let mut failures = Vec::new();
+    for (doc_index, pdf_path) in entries.iter().enumerate() {
+        let data = std::fs::read(pdf_path).unwrap();
+        let Ok(doc) = pdfrs::Document::parse(&data) else {
+            continue;
+        };
+        let mut extractor = TextExtractor::new(&doc);
+        for page in 0..doc.page_count().unwrap_or(0) {
+            let Ok(text) = extractor.page_text(page) else { continue };
+            let mut words: Vec<&str> = text
+                .split_whitespace()
+                .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphanumeric))
+                .collect();
+            words.sort_unstable();
+            words.dedup();
+            // Up to 12 words spread over the page's vocabulary.
+            let step = (words.len() / 12).max(1);
+            for (word_index, word) in words.iter().step_by(step).take(12).enumerate() {
+                let matches = extractor.search_page(page, word, &SearchOptions::default()).unwrap();
+                let ok = !matches.is_empty()
+                    && matches.iter().all(|m| {
+                        m.text.to_lowercase() == word.to_lowercase() && m.bbox.width() > 0.0 && m.bbox.height() > 0.0
+                    });
+                if !ok {
+                    failures.push(format!(
+                        "document #{doc_index}, page {page}, sampled word #{word_index}: {} match(es), none valid",
+                        matches.len()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "search inconsistencies:\n{}", failures.join("\n"));
+}

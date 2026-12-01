@@ -8,7 +8,9 @@
 mod common;
 
 use pdfrs::content::{ContentSink, GlyphInfo, Operation, operations};
-use pdfrs::text::{PAGE_SEPARATOR, ReadingOrder, TextExtractor, TextOptions, TextSpan};
+use pdfrs::text::{
+    PAGE_SEPARATOR, ReadingOrder, SearchOptions, TextExtractor, TextGlyph, TextMatch, TextOptions, TextSpan,
+};
 use pdfrs::{Dict, Document, Error, Matrix, Name, ObjId, Object, Page, ParseOptions, PdfString, Point, Rect, Stream};
 
 fn assert_send_sync<T: Send + Sync>() {}
@@ -20,6 +22,8 @@ fn thread_safety_and_error_traits() {
     assert_send_sync::<Page<'static>>();
     assert_send_sync::<Object<'static>>();
     assert_send_sync::<TextSpan>();
+    assert_send_sync::<TextMatch>();
+    assert_send_sync::<TextGlyph>();
     assert_error::<Error>();
 }
 
@@ -108,6 +112,25 @@ fn extractor_api() {
     assert_eq!(ex.page_spans(0).unwrap()[0].text, "api");
     assert_eq!(ex.document_text().unwrap(), "api");
     assert_eq!(ex.options().word_gap, TextOptions::default().word_gap);
+}
+
+#[test]
+fn search_api() {
+    let pdf = common::single_page("BT /F1 12 Tf 72 720 Td (find me) Tj ET");
+    let doc = Document::parse(&pdf).unwrap();
+    let options = SearchOptions::default()
+        .with_case_sensitive(false)
+        .with_whole_word(true);
+    assert!(!options.case_sensitive && options.whole_word);
+    let mut ex = TextExtractor::new(&doc);
+    let found: Vec<TextMatch> = ex.search("me", &options).unwrap();
+    let m = &found[0];
+    let (_page, _text, _rects, _bbox): (usize, &String, &Vec<Rect>, Rect) = (m.page, &m.text, &m.rects, m.bbox);
+    assert_eq!(ex.search_page(0, "find", &SearchOptions::default()).unwrap().len(), 1);
+    let glyphs: Vec<TextGlyph> = ex.page_glyphs(0).unwrap();
+    let g = &glyphs[0];
+    let (_text, _bbox, _size, _angle): (&String, Rect, f64, f64) = (&g.text, g.bbox, g.font_size, g.angle);
+    assert_eq!(doc.search("find").unwrap().len(), 1);
 }
 
 #[test]
