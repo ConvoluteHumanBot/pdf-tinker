@@ -106,6 +106,20 @@ The next milestones, roughly in order:
 7. **Performance work.** Memory-mapped input, benchmarks, SIMD in hot loops if profiling justifies it, parallel page extraction.
 8. **Rendering** (long term). Another `ContentSink` on top of the same interpreter.
 
+## Performance
+
+Performance is tracked in a separate benchmark repository (`pdf-tinker-bench`). It compares text extraction against OpenPDF (Java), MuPDF (C, through PyMuPDF) and pypdf (Python) on the same documents, measuring speed, peak memory and character coverage.
+
+On a first corpus of 14 real-world documents (December 2026, Intel Core Ultra 7 255H, WSL), pdfrs was the fastest library on every document. Its median per-document warm time compares as follows:
+
+| Library | Speed vs pdfrs | Peak memory |
+|---|---|---|
+| MuPDF | 2.8× slower | ~57 MB |
+| OpenPDF | 6.5× slower | ~290 MB (JVM) |
+| pypdf | 14× slower | ~37 MB |
+
+pdfrs itself peaked at 1–2 MB. Peak memory includes each runtime (JVM, Python interpreter). Treat these as indicative numbers, not a rigorous comparison.
+
 ## Architecture
 
 ```text

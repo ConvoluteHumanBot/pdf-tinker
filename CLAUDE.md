@@ -23,7 +23,10 @@ cargo doc --no-deps                                  # RUSTDOCFLAGS=-D warnings 
 cargo test                                           # see Windows caveat below
 PDFRS_BLESS=1 cargo test --test corpus               # rewrite golden files (review the diff!)
 cargo run --release --example extract -- file.pdf [--spans] [--stream-order]
+cargo run --release --example inspect -- file.pdf    # structure only, prints no document text
 ```
+
+Benchmark: it lives in the separate repository `../pdf-tinker-bench` (run `./setup.sh` once, then `./run.sh`, under Linux/WSL). It compares pdfrs with OpenPDF (built from `../openPDF`), MuPDF (PyMuPDF) and pypdf. **Never copy code or techniques from those libraries.** They are only called through their public APIs, for measurement. Re-run the benchmark after performance-relevant changes, and compare against previous `results/*.json` from the same machine. Only the summary table belongs in this repository (README "Performance" section).
 
 **Windows caveat:** on the main development machine, Smart App Control blocks locally built test executables (`os error 4551`). Build, clippy and doc work on Windows, but **tests must run in WSL**:
 
