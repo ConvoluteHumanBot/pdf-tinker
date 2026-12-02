@@ -21,6 +21,12 @@
 //! is assembled: [`PreparedSignature::embed_appended`] and [`sign_appended`]
 //! return only the new revision, to append to the original file.
 //!
+//! An existing field's seed value (`/SV`, [`SeedValue`]) is honoured:
+//! [`prepare`] applies the constraints on the signature dictionary and the
+//! document lock, and [`sign`] asks the signer to vouch for the rest
+//! ([`Signer::check_seed_value`]). `pades::sign` (feature `pades`) adapts the
+//! CMS signature to them.
+//!
 //! [`sign`] runs the three steps. Creating the CMS structure itself needs
 //! cryptography and will come with a dedicated backend (external crates, by
 //! design). [`Document::signatures`](crate::Document::signatures) lists
@@ -32,15 +38,17 @@ mod date;
 pub mod pades;
 mod prepare;
 mod read;
+pub(crate) mod seed;
 
 use std::time::SystemTime;
 
 pub use appearance::{Appearance, JpegImage};
 pub use prepare::{PreparedSignature, prepare};
 pub use read::{Coverage, SignatureInfo};
+pub use seed::{CertSeedValue, LockDocument, SeedValue, SignaturePolicy, TimestampSeed};
 
 use crate::document::Document;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::geom::Rect;
 
 /// The bytes covered by a signature: the whole file except the `/Contents`
@@ -111,6 +119,28 @@ pub trait Signer {
     /// reserves 16384 bytes.
     fn estimated_size(&self) -> Option<usize> {
         None
+    }
+
+    /// Checks the constraints of the target field's seed value (`/SV`) that
+    /// only the signer can meet: the certificate (`/Cert`), the digest
+    /// (`/DigestMethod`), a signature timestamp (`/TimeStamp`), revocation
+    /// information (`/AddRevInfo`) and the signature policy. [`sign`] calls
+    /// it before signing an existing field that has a seed value; an error
+    /// stops signing. The other constraints are checked by [`prepare`].
+    ///
+    /// The default refuses any such *required* constraint
+    /// ([`Error::SeedValue`]), since a generic signer cannot vouch for it.
+    /// Signers that know their certificate and algorithms override it
+    /// (`pades::CmsSigner` does).
+    fn check_seed_value(&self, seed: &SeedValue) -> Result<()> {
+        let open = seed::signer_constraints(seed);
+        if open.is_empty() {
+            return Ok(());
+        }
+        Err(Error::SeedValue(format!(
+            "the field requires {} and this signer does not check them (see Signer::check_seed_value)",
+            open.join(", ")
+        )))
     }
 }
 
@@ -208,7 +238,9 @@ pub struct SignOptions {
     ///   untouched. A field `/Lock` is honoured: the signature carries the
     ///   matching FieldMDP reference (ISO 32000-1 12.8.2.4), and a field
     ///   locked by an earlier signature cannot be signed
-    ///   ([`Error::NotPermitted`](crate::Error::NotPermitted)).
+    ///   ([`Error::NotPermitted`]). The field's
+    ///   seed value (`/SV`) is honoured: see [`SeedValue`] and
+    ///   [`Error::SeedValue`].
     ///
     /// Either way the signature is appended as an incremental update.
     pub create_field: bool,
@@ -235,7 +267,9 @@ pub struct SignOptions {
     pub reserved_size: Option<usize>,
     /// `/Name`: the signer's name.
     pub signer_name: Option<String>,
-    /// `/Reason` for signing.
+    /// `/Reason` for signing. When the field's seed value requires one of
+    /// its `/Reasons`, it must be one of them; when it requires no reason
+    /// (`/Reasons` empty or `.`), it is left out.
     pub reason: Option<String>,
     /// `/Location` of signing.
     pub location: Option<String>,
@@ -255,7 +289,24 @@ pub struct SignOptions {
     /// once; the field gets one widget annotation per place, each with its
     /// own appearance. Much cheaper than signing once per appearance.
     /// Default: none.
+    ///
+    /// A PDF 1.x feature: PDF 2.0 says signature fields "shall never refer
+    /// to more than one annotation" (ISO 32000-2 12.7.5.5), so extras on a
+    /// PDF 2.0 document (header, or a later catalog `/Version`) are an
+    /// [`Error::InvalidInput`]. Sign once per place there (e.g.
+    /// `pades::sign_many`).
     pub additional_widgets: Vec<Widget>,
+    /// Whether this signature locks the document: no change at all is
+    /// permitted after it (PDF 2.0, ISO 32000-2 Table 236). The field's lock
+    /// dictionary gets `/P 1` (created with `/Action /All` if the field has
+    /// none) and the signature carries the matching FieldMDP reference.
+    ///
+    /// `None` (default) follows the field's seed value (`/LockDocument`):
+    /// lock if it says `true`, otherwise not. `Some(_)` decides explicitly;
+    /// it is an error ([`Error::SeedValue`]) when
+    /// it contradicts a *required* `/LockDocument`. Document timestamps
+    /// cannot lock.
+    pub lock_document: Option<bool>,
 }
 
 impl Default for SignOptions {
@@ -275,6 +326,7 @@ impl Default for SignOptions {
             appearance: None,
             certification: None,
             additional_widgets: Vec::new(),
+            lock_document: None,
         }
     }
 }
@@ -382,14 +434,23 @@ impl SignOptions {
         self.additional_widgets.push(Widget::new(page, rect));
         self
     }
+
+    /// Sets [`SignOptions::lock_document`].
+    pub fn with_lock_document(mut self, lock: bool) -> Self {
+        self.lock_document = Some(lock);
+        self
+    }
 }
 
 /// Prepares a signature, asks `signer` for the signature value and embeds
 /// it. Returns the signed document (original bytes plus the new revision).
 ///
 /// Without an explicit [`SignOptions::reserved_size`], the space reserved
-/// for the signature is the signer's [`Signer::estimated_size`].
+/// for the signature is the signer's [`Signer::estimated_size`]. When an
+/// existing field has a seed value, the signer checks its part of it first
+/// ([`Signer::check_seed_value`]).
 pub fn sign(doc: &Document<'_>, options: &SignOptions, signer: &dyn Signer) -> Result<Vec<u8>> {
+    check_signer(doc, options, signer)?;
     let reserved = options
         .reserved_size
         .or_else(|| signer.estimated_size())
@@ -402,11 +463,20 @@ pub fn sign(doc: &Document<'_>, options: &SignOptions, signer: &dyn Signer) -> R
 /// original bytes are neither copied nor kept in memory twice, which matters
 /// for large documents.
 pub fn sign_appended(doc: &Document<'_>, options: &SignOptions, signer: &dyn Signer) -> Result<Vec<u8>> {
+    check_signer(doc, options, signer)?;
     let reserved = options
         .reserved_size
         .or_else(|| signer.estimated_size())
         .unwrap_or(prepare::DEFAULT_RESERVED_SIZE);
     sign_with(doc, options, options.sub_filter, reserved, signer, Output::Appended)
+}
+
+/// Lets the signer check the target field's seed value, if it has one.
+fn check_signer(doc: &Document<'_>, options: &SignOptions, signer: &dyn Signer) -> Result<()> {
+    match seed::target_seed(doc, options)? {
+        Some(seed) => signer.check_seed_value(&seed),
+        None => Ok(()),
+    }
 }
 
 /// What [`sign_with`] returns.
@@ -455,5 +525,14 @@ impl Document<'_> {
     /// Signing checks this: see [`DocMdpPermissions`].
     pub fn docmdp_permissions(&self) -> Result<Option<DocMdpPermissions>> {
         read::docmdp_permissions(self)
+    }
+
+    /// The seed value dictionary (`/SV`) of the signature field with this
+    /// fully qualified name, or `None` if there is no such signature field
+    /// or it has no seed value.
+    pub fn seed_value(&self, field_name: &str) -> Result<Option<SeedValue>> {
+        Ok(read::find_field(self, field_name)?
+            .filter(|f| f.field_type.as_deref() == Some(&b"Sig"[..]))
+            .and_then(|f| seed::of_field(self, &f.dict)))
     }
 }

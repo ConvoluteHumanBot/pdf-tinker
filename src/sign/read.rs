@@ -195,6 +195,29 @@ fn locks<'a>(doc: &Document<'a>, lock: &Dict<'a>, name: &str) -> bool {
 /// FieldMDP transform parameters of the signature that fills the field.
 pub(crate) fn field_lock<'a>(doc: &Document<'a>, field: &Dict<'a>) -> Option<FieldLock> {
     let lock = field.get("Lock").and_then(|l| doc.resolve_dict(l).ok())?;
+    lock_params(doc, &lock)
+}
+
+/// Whether the document is PDF 2.0 or later: the header version, or the
+/// catalog's `/Version` when that is later (ISO 32000-2 7.2.2 and Table 29).
+pub(crate) fn is_pdf_2(doc: &Document<'_>) -> bool {
+    fn major(version: &[u8]) -> Option<u32> {
+        let digits = version.split(|&b| b == b'.').next()?;
+        std::str::from_utf8(digits).ok()?.trim().parse().ok()
+    }
+    let header = doc.version().and_then(|v| major(v.as_bytes()));
+    let catalog = doc.catalog().ok().and_then(|c| c.get_name("Version").and_then(major));
+    header.max(catalog).is_some_and(|m| m >= 2)
+}
+
+/// The `/P` of a field's lock dictionary (PDF 2.0), if any.
+pub(crate) fn lock_permissions<'a>(doc: &Document<'a>, field: &Dict<'a>) -> Option<i64> {
+    let lock = field.get("Lock").and_then(|l| doc.resolve_dict(l).ok())?;
+    integer(doc, &lock, "P")
+}
+
+/// See [`field_lock`]; from the lock dictionary itself.
+pub(crate) fn lock_params<'a>(doc: &Document<'a>, lock: &Dict<'a>) -> Option<FieldLock> {
     let action = lock
         .get_name("Action")
         .filter(|a| matches!(*a, b"All" | b"Include" | b"Exclude"))?

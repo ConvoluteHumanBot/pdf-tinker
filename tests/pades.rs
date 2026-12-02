@@ -16,7 +16,7 @@ use pdfrs::sign::pades::{
     ValidationData,
 };
 use pdfrs::sign::{Appearance, Coverage, DocMdpPermissions, JpegImage, SignOptions};
-use pdfrs::{Document, Error, Object, Rect};
+use pdfrs::{Document, Error, ObjId, Object, Rect};
 use spki::SubjectPublicKeyInfoOwned;
 use x509_cert::builder::{Builder, CertificateBuilder, Profile};
 use x509_cert::ext::pkix::ExtendedKeyUsage;
@@ -811,6 +811,284 @@ fn certification_without_changes_allows_only_timestamps_and_validation_data() {
     assert_eq!(results[0].0.certification, Some(DocMdpPermissions::NoChanges));
 }
 
+// ------------------------------------------------------------- seed values
+
+const SHA384_OID: &[u8] = &[0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+const SHA512_OID: &[u8] = &[0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+/// id-aa-ets-sigPolicyId (1.2.840.113549.1.9.16.2.15).
+const SIG_POLICY_OID: &[u8] = &[
+    0x06, 0x0B, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x02, 0x0F,
+];
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// A form with the empty signature field "Sig" (object 7) carrying the seed
+/// value `sv`.
+fn seeded_form(sv: &str) -> Vec<u8> {
+    document_with_empty_signature_fields(
+        &[("Sig", [50.0, 50.0, 250.0, 110.0], &format!("/SV << {sv} >>"))],
+        false,
+    )
+}
+
+fn into_sig() -> SignOptions {
+    options().with_create_field(false).with_field_name("Sig")
+}
+
+/// The CMS object of the signature in field "Sig".
+fn sig_contents(signed: &[u8]) -> Vec<u8> {
+    let doc = Document::parse(signed).unwrap();
+    let field = doc.resolve_dict(&Object::Reference(ObjId::new(7, 0))).unwrap();
+    let sig = doc.resolve_dict(field.get("V").unwrap()).unwrap();
+    sig.get("Contents").and_then(Object::as_string).unwrap().to_vec()
+}
+
+fn seed_err(result: pdfrs::Result<Vec<u8>>) -> String {
+    match result {
+        Err(Error::SeedValue(message)) => message,
+        other => panic!("expected a seed value error, got {:?}", other.map(|b| b.len())),
+    }
+}
+
+fn alice(pki: &Pki) -> CmsSigner {
+    let (key, chain) = pki.p256_signer(2, 10, "CN=Alice,O=pdfrs");
+    CmsSigner::new(key, chain).unwrap()
+}
+
+/// Signs field "Sig" of `seeded_form(sv)`; the signature must verify.
+fn sign_seeded(sv: &str, signer: &CmsSigner) -> pdfrs::Result<Vec<u8>> {
+    let pdf = seeded_form(sv);
+    let signed = pades::sign(&Document::parse(&pdf).unwrap(), &into_sig(), signer)?;
+    let (_, report) = Document::parse(&signed).unwrap().verify_signatures().unwrap().remove(0);
+    assert!(report.is_intact(), "{sv}: {report:?}");
+    Ok(signed)
+}
+
+/// A self-signed root with the test root's name but another key.
+fn forged_root() -> Certificate {
+    let key = p256_key(77);
+    let spki = SubjectPublicKeyInfoOwned::from_key(*key.verifying_key()).unwrap();
+    let builder = CertificateBuilder::new(
+        Profile::Root,
+        SerialNumber::from(1u32),
+        Validity::from_now(Duration::from_secs(86_400)).unwrap(),
+        Name::from_str("CN=pdfrs Test Root,O=pdfrs").unwrap(),
+        spki,
+        &key,
+    )
+    .unwrap();
+    let cert = builder.build::<p256::ecdsa::DerSignature>().unwrap();
+    Certificate::from_der(&cert.to_der().unwrap()).unwrap()
+}
+
+#[test]
+fn seed_value_encoding_and_digest() {
+    let pki = Pki::new();
+    let signer = alice(&pki);
+    let sub_filter = |signed: &[u8]| {
+        let (info, _) = Document::parse(signed).unwrap().verify_signatures().unwrap().remove(0);
+        info.sub_filter.unwrap()
+    };
+
+    // The first listed encoding the signer produces is used, required or not.
+    let signed = sign_seeded("/SubFilter [/adbe.x509.rsa_sha1 /adbe.pkcs7.detached]", &signer).unwrap();
+    assert_eq!(sub_filter(&signed), "adbe.pkcs7.detached");
+    let signed = sign_seeded(
+        "/Ff 2 /SubFilter [/ETSI.CAdES.detached /adbe.pkcs7.detached]",
+        &alice(&pki).pades(false),
+    )
+    .unwrap();
+    assert_eq!(sub_filter(&signed), "ETSI.CAdES.detached");
+    seed_err(sign_seeded("/Ff 2 /SubFilter [/adbe.x509.rsa_sha1]", &signer));
+    sign_seeded("/SubFilter [/adbe.x509.rsa_sha1]", &signer).unwrap();
+
+    // A required digest list: the first of SHA-256/384/512 it names, unless
+    // the configured digest is listed.
+    let signed = sign_seeded("/Ff 64 /DigestMethod [/SHA512 /SHA384]", &signer).unwrap();
+    assert!(find_bytes(&sig_contents(&signed), SHA384_OID).is_some());
+    let sha512 = alice(&pki).with_digest(DigestAlgorithm::Sha512);
+    let signed = sign_seeded("/Ff 64 /DigestMethod [/SHA384 /SHA512]", &sha512).unwrap();
+    assert!(find_bytes(&sig_contents(&signed), SHA512_OID).is_some());
+    // Only a recommendation when not required.
+    let signed = sign_seeded("/DigestMethod [/SHA512]", &signer).unwrap();
+    assert!(find_bytes(&sig_contents(&signed), SHA512_OID).is_none());
+    // Unsupported digests: refused for RSA keys only (Table 237).
+    sign_seeded("/Ff 64 /DigestMethod [/SHA1 /RIPEMD160]", &signer).unwrap();
+
+    use rand_chacha::rand_core::SeedableRng;
+    let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(7);
+    let rsa_key = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let rsa_spki = SubjectPublicKeyInfoOwned::from_key(rsa_key.to_public_key()).unwrap();
+    let rsa_cert = pki.issue(13, "CN=RSA Signer", rsa_spki, false);
+    let rsa_der = rsa::pkcs8::EncodePrivateKey::to_pkcs8_der(&rsa_key).unwrap();
+    let rsa = CmsSigner::new(PrivateKey::from_pkcs8_der(rsa_der.as_bytes()).unwrap(), vec![rsa_cert]).unwrap();
+    let message = seed_err(sign_seeded("/Ff 64 /DigestMethod [/SHA1 /RIPEMD160]", &rsa));
+    assert!(message.contains("SHA1"), "{message}");
+    sign_seeded("/Ff 64 /DigestMethod [/SHA1 /SHA256]", &rsa).unwrap();
+
+    // The generic sign() cannot change a CmsSigner's digest: it asks for it.
+    let pdf = seeded_form("/Ff 64 /DigestMethod [/SHA512]");
+    let doc = Document::parse(&pdf).unwrap();
+    let message = seed_err(pdfrs::sign::sign(&doc, &into_sig(), &signer));
+    assert!(
+        message.contains("SHA512") && message.contains("with_digest"),
+        "{message}"
+    );
+    assert!(pdfrs::sign::sign(&doc, &into_sig(), &sha512).is_ok());
+}
+
+#[test]
+fn seed_value_certificate_constraints() {
+    let pki = Pki::new();
+    let signer = alice(&pki);
+    let leaf = signer_certificate(&pki);
+    let cert_sv = |cert: &str| format!("/Cert << {cert} >>");
+    let ok = |cert: &str| {
+        sign_seeded(&cert_sv(cert), &signer).unwrap_or_else(|e| panic!("{cert}: {e:?}"));
+    };
+    let refused = |cert: &str| seed_err(sign_seeded(&cert_sv(cert), &signer));
+
+    // Subject: the signer certificate itself.
+    ok(&format!("/Ff 1 /Subject [<00> <{}>]", hex(leaf.der())));
+    refused(&format!("/Ff 1 /Subject [<{}>]", hex(pki.root.der())));
+    ok(&format!("/Subject [<{}>]", hex(pki.root.der())));
+
+    // Issuer: the chain leads to a listed certificate, checked by signature.
+    let root = hex(pki.root.der());
+    ok(&format!("/Ff 2 /Issuer [<{root}>]"));
+    refused(&format!("/Ff 2 /Issuer [<{}>]", hex(forged_root().der())));
+    let (key, _) = pki.p256_signer(2, 10, "CN=Alice,O=pdfrs");
+    let leaf_only = CmsSigner::new(key, vec![leaf.clone()]).unwrap();
+    sign_seeded(&cert_sv(&format!("/Ff 2 /Issuer [<{root}>]")), &leaf_only).unwrap();
+
+    // OID: certificate policies, only used together with Issuer.
+    assert!(refused(&format!("/Ff 6 /Issuer [<{root}>] /OID [(1.2.3.4)]")).contains("OID"));
+    ok("/Ff 4 /OID [(1.2.3.4)]");
+
+    // SubjectDN: every dictionary's attributes, compared case-insensitively.
+    ok("/Ff 8 /SubjectDN [<< /CN (alice) /O (PDFRS) >>]");
+    ok("/Ff 8 /SubjectDN [<< /2.5.4.3 (Alice) >>]");
+    refused("/Ff 8 /SubjectDN [<< /CN (Alice) >> << /CN (Bob) >>]");
+    refused("/Ff 8 /SubjectDN [<< /CN (Alice) /OU (Sales) >>]");
+    refused("/Ff 8 /SubjectDN [<< /NoSuchAttribute (Alice) >>]");
+
+    // KeyUsage: leaf certificates have digitalSignature and nonRepudiation.
+    ok("/Ff 32 /KeyUsage [(11)]");
+    ok("/Ff 32 /KeyUsage [(0) (1X0)]");
+    refused("/Ff 32 /KeyUsage [(0)]");
+    refused("/Ff 32 /KeyUsage [(XX1)]");
+
+    // URL: shown in the error; Browser (the default) ignores the URL bit.
+    let message = refused("/Ff 1 /Subject [<00>] /URL (https://enrol.example)");
+    assert!(message.contains("https://enrol.example"), "{message}");
+    ok("/Ff 64 /URL (https://enrol.example) /URLType /Browser");
+    assert!(refused("/Ff 64 /URL (https://x.example) /URLType /ASSP").contains("ASSP"));
+}
+
+fn signer_certificate(pki: &Pki) -> Certificate {
+    pki.p256_signer(2, 10, "CN=Alice,O=pdfrs").1.remove(0)
+}
+
+#[test]
+fn seed_value_timestamp_revocation_and_policy() {
+    let pki = Pki::new();
+    let signer = alice(&pki);
+    let clock = fixed_time();
+
+    // A required signature timestamp needs a TSA.
+    let sv = "/TimeStamp << /URL (http://tsa.example) /Ff 1 >>";
+    let message = seed_err(sign_seeded(sv, &signer));
+    assert!(message.contains("http://tsa.example"), "{message}");
+    let stamped = sign_seeded(sv, &alice(&pki).with_timestamp(pki.tsa(clock))).unwrap();
+    let (_, report) = Document::parse(&stamped)
+        .unwrap()
+        .verify_signatures()
+        .unwrap()
+        .remove(0);
+    assert!(report.timestamp.is_some());
+    sign_seeded("/TimeStamp << /URL (http://tsa.example) >>", &signer).unwrap();
+
+    // Revocation information inside the signature is not supported.
+    seed_err(sign_seeded("/Ff 32 /AddRevInfo true", &signer));
+    sign_seeded("/AddRevInfo true", &signer).unwrap();
+
+    // A signature policy (PDF 2.0): a signature-policy-identifier attribute.
+    let hash = hex(&[0xAB; 32]);
+    let signed = sign_seeded(
+        &format!(
+            "/Cert << /SignaturePolicyOID (1.2.3.4.5) /SignaturePolicyHashValue <{hash}> \
+             /SignaturePolicyHashAlgorithm /SHA256 >>"
+        ),
+        &signer,
+    )
+    .unwrap();
+    let contents = sig_contents(&signed);
+    assert!(find_bytes(&contents, SIG_POLICY_OID).is_some());
+    assert!(
+        find_bytes(&contents, &[0x06, 0x04, 0x2A, 0x03, 0x04, 0x05]).is_some(),
+        "policy OID"
+    );
+    assert!(find_bytes(&contents, &[0xAB; 32]).is_some(), "policy hash");
+    // Without a hash: an empty one (the policy is implied by the OID).
+    let signed = sign_seeded("/Cert << /SignaturePolicyOID (1.2.3.4.5) >>", &signer).unwrap();
+    assert!(find_bytes(&sig_contents(&signed), SIG_POLICY_OID).is_some());
+    seed_err(sign_seeded("/Cert << /SignaturePolicyOID (not an oid) >>", &signer));
+    seed_err(sign_seeded(
+        &format!("/Cert << /SignaturePolicyOID (1.2.3.4.5) /SignaturePolicyHashValue <{hash}> >>"),
+        &signer,
+    ));
+    // The generic sign() leaves the policy to pades::sign.
+    let pdf = seeded_form("/Cert << /SignaturePolicyOID (1.2.3.4.5) >>");
+    seed_err(pdfrs::sign::sign(&Document::parse(&pdf).unwrap(), &into_sig(), &signer));
+}
+
+#[test]
+fn seed_values_in_sign_many_and_document_timestamps() {
+    let pki = Pki::new();
+    // PKCS#7 signers switched to CAdES (PKCS#7 signing-time attributes
+    // would make the outputs differ).
+    let signer = alice(&pki).pades(false);
+    let pdf = seeded_form("/Ff 66 /SubFilter [/ETSI.CAdES.detached] /DigestMethod [/SHA384]");
+    let doc = Document::parse(&pdf).unwrap();
+    let opts = into_sig().with_signing_time(UNIX_EPOCH + Duration::from_secs(1_800_000_000));
+    let many = pades::sign_many(&doc, &[(opts.clone(), &signer)]).unwrap();
+    let one = pades::sign(&doc, &opts, &signer).unwrap();
+    assert!(many == one, "sign_many must apply the seed value like sign");
+    assert!(find_bytes(&sig_contents(&many), SHA384_OID).is_some());
+    let (info, report) = Document::parse(&many).unwrap().verify_signatures().unwrap().remove(0);
+    assert_eq!(info.sub_filter.as_deref(), Some("ETSI.CAdES.detached"));
+    assert!(report.is_intact(), "{report:?}");
+
+    // Document timestamps take the required digest; certificate
+    // constraints cannot be met by a timestamp.
+    let ts_options = SignOptions::default().with_create_field(false).with_field_name("Sig");
+    let tsa = pki.tsa(fixed_time());
+    let pdf = seeded_form("/Ff 64 /DigestMethod [/SHA512]");
+    let stamped = pades::timestamp_document(
+        &Document::parse(&pdf).unwrap(),
+        &tsa,
+        DigestAlgorithm::Sha256,
+        &ts_options,
+    )
+    .unwrap();
+    assert!(find_bytes(&sig_contents(&stamped), SHA512_OID).is_some());
+    let (_, report) = Document::parse(&stamped)
+        .unwrap()
+        .verify_signatures()
+        .unwrap()
+        .remove(0);
+    assert!(report.is_intact(), "{report:?}");
+    let pdf = seeded_form("/Cert << /Ff 8 /SubjectDN [<< /CN (Alice) >>] >>");
+    seed_err(pades::timestamp_document(
+        &Document::parse(&pdf).unwrap(),
+        &tsa,
+        DigestAlgorithm::Sha256,
+        &ts_options,
+    ));
+}
+
 // ------------------------------------------------------------- external validation
 
 /// With `PDFRS_PADES_OUT=<dir>`, writes signed samples and the test root
@@ -927,6 +1205,40 @@ fn write_samples_for_external_validation() {
     )
     .unwrap();
     std::fs::write(dir.join("many.pdf"), many).unwrap();
+
+    // Seed values: encoding, digest and reason imposed by the field, which
+    // locks the document; B-LTA afterwards is still permitted.
+    let form = seeded_form(
+        "/Type /SV /Ff 202 /SubFilter [/ETSI.CAdES.detached] /DigestMethod [/SHA384] \
+         /Reasons [(Approved) (Reviewed)] /LockDocument /true",
+    );
+    let seeded = pades::sign(
+        &Document::parse(&form).unwrap(),
+        &into_sig()
+            .with_reason("Approved")
+            .with_appearance(Appearance::default()),
+        &signer(true).pades(false),
+    )
+    .unwrap();
+    let seeded_doc = Document::parse(&seeded).unwrap();
+    let data = ValidationData::from_signatures(&seeded_doc).unwrap();
+    let seeded_lt = pades::add_validation_data(&seeded_doc, &data, true).unwrap();
+    let seeded_lta = pades::timestamp_document(
+        &Document::parse(&seeded_lt).unwrap(),
+        &pki.tsa(clock),
+        DigestAlgorithm::Sha256,
+        &SignOptions::default(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("seed_locked_lta.pdf"), &seeded_lta).unwrap();
+    // A signature policy (PAdES-EPES).
+    let form = seeded_form(&format!(
+        "/Cert << /SignaturePolicyOID (1.3.6.1.4.1.99999.2) /SignaturePolicyHashAlgorithm /SHA256 \
+         /SignaturePolicyHashValue <{}> >>",
+        hex(&[0x5A; 32])
+    ));
+    let policy = pades::sign(&Document::parse(&form).unwrap(), &into_sig(), &signer(false)).unwrap();
+    std::fs::write(dir.join("seed_policy.pdf"), &policy).unwrap();
 }
 
 // ------------------------------------------------------------- PKCS#11

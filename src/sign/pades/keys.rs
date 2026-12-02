@@ -36,6 +36,11 @@ pub(crate) mod oid {
     pub(crate) const SIGNING_TIME: Oid = Oid::new_unwrap("1.2.840.113549.1.9.5");
     pub(crate) const SIGNING_CERTIFICATE_V2: Oid = Oid::new_unwrap("1.2.840.113549.1.9.16.2.47");
     pub(crate) const TIMESTAMP_TOKEN: Oid = Oid::new_unwrap("1.2.840.113549.1.9.16.2.14");
+    /// `id-aa-ets-sigPolicyId` (CAdES signature-policy-identifier).
+    pub(crate) const SIG_POLICY_ID: Oid = Oid::new_unwrap("1.2.840.113549.1.9.16.2.15");
+    pub(crate) const SHA1: Oid = Oid::new_unwrap("1.3.14.3.2.26");
+    pub(crate) const RIPEMD160: Oid = Oid::new_unwrap("1.3.36.3.2.1");
+    pub(crate) const KEY_USAGE: Oid = Oid::new_unwrap("2.5.29.15");
 }
 
 /// Hash algorithm used for the document digest and the CMS signature.
@@ -66,6 +71,26 @@ impl DigestAlgorithm {
             oid::SHA384 => Some(DigestAlgorithm::Sha384),
             oid::SHA512 => Some(DigestAlgorithm::Sha512),
             _ => None,
+        }
+    }
+
+    /// From a PDF digest name (`SHA256`, `SHA384`, `SHA512`; ISO 32000-2
+    /// Table 260).
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_uppercase().as_str() {
+            "SHA256" => Some(DigestAlgorithm::Sha256),
+            "SHA384" => Some(DigestAlgorithm::Sha384),
+            "SHA512" => Some(DigestAlgorithm::Sha512),
+            _ => None,
+        }
+    }
+
+    /// The PDF name of the algorithm (`SHA256`, ...).
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            DigestAlgorithm::Sha256 => "SHA256",
+            DigestAlgorithm::Sha384 => "SHA384",
+            DigestAlgorithm::Sha512 => "SHA512",
         }
     }
 

@@ -237,6 +237,38 @@ fn additional_widgets_errors() {
 }
 
 #[test]
+fn pdf_2_signature_fields_have_a_single_widget() {
+    // ISO 32000-2 12.7.5.5: "signature fields shall never refer to more than
+    // one annotation". PDF 1.x documents keep the feature.
+    let r = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let extras = options().with_rect(r).with_additional_widget(0, r);
+    let pdf_17 = single_page("");
+    let mut header_20 = pdf_17.clone();
+    header_20[..8].copy_from_slice(b"%PDF-2.0");
+    // A 1.7 header with a later catalog /Version (object 1).
+    let catalog_20 = append_update(
+        &pdf_17,
+        &[(1, b"<< /Type /Catalog /Pages 2 0 R /Version /2.0 >>".to_vec())],
+        1,
+    );
+    // An earlier catalog /Version does not lower the header's.
+    let catalog_14 = append_update(
+        &header_20,
+        &[(1, b"<< /Type /Catalog /Pages 2 0 R /Version /1.4 >>".to_vec())],
+        1,
+    );
+    for pdf in [&header_20, &catalog_20, &catalog_14] {
+        let doc = Document::parse(pdf).unwrap();
+        assert!(!doc.is_repaired());
+        assert!(matches!(sign::prepare(&doc, &extras), Err(Error::InvalidInput(_))));
+        // One widget per field is fine.
+        assert!(sign::prepare(&doc, &options().with_rect(r)).is_ok());
+    }
+    let signed = sign_pdf(&pdf_17, &extras);
+    assert_eq!(Document::parse(&signed).unwrap().signatures().unwrap().len(), 1);
+}
+
+#[test]
 fn second_signature_keeps_the_first_valid() {
     let base = single_page("BT /F1 12 Tf 72 720 Td (Twice) Tj ET");
     let once = sign_pdf(&base, &options().with_signer_name("Alice"));

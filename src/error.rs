@@ -65,6 +65,10 @@ pub enum Error {
     /// The document's own permissions forbid the requested change (e.g. a
     /// certification signature that allows no changes, DocMDP P = 1).
     NotPermitted(&'static str),
+    /// The signature would break a constraint of the signature field's seed
+    /// value dictionary (`/SV`, ISO 32000-2 12.7.5.5), so signing does not
+    /// take place. The message names the constraint.
+    SeedValue(String),
     /// A cryptographic operation failed (key or certificate parsing,
     /// signing, timestamping...).
     Crypto(String),
@@ -93,6 +97,7 @@ impl fmt::Display for Error {
             Error::LimitExceeded(what) => write!(f, "safety limit exceeded: {what}"),
             Error::InvalidInput(what) => write!(f, "invalid input: {what}"),
             Error::NotPermitted(what) => write!(f, "not permitted: {what}"),
+            Error::SeedValue(what) => write!(f, "seed value constraint not met: {what}"),
             Error::Crypto(what) => write!(f, "cryptographic error: {what}"),
         }
     }

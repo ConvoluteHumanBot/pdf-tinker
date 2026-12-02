@@ -202,6 +202,81 @@ fn writing_and_signing_api() {
     let _: Option<pdfrs::sign::DocMdpPermissions> = doc.docmdp_permissions().unwrap();
     let _ = Error::InvalidInput("x");
     let _ = Error::NotPermitted("x");
+    let _ = Error::SeedValue(String::new());
+}
+
+#[test]
+fn seed_value_api() {
+    use pdfrs::sign::{CertSeedValue, LockDocument, SeedValue, SignOptions, SignaturePolicy, Signer, TimestampSeed};
+
+    let options = SignOptions::default().with_lock_document(true);
+    let _: Option<bool> = options.lock_document;
+    assert_eq!(SignOptions::default().lock_document, None);
+
+    let pdf = common::document_with_empty_signature_fields(
+        &[(
+            "F",
+            [0.0, 0.0, 1.0, 1.0],
+            "/SV << /Ff 1 /Cert << /SignaturePolicyOID (1.2.3) >> /TimeStamp << /URL (u) >> >>",
+        )],
+        false,
+    );
+    let doc = Document::parse(&pdf).unwrap();
+    let seed: SeedValue = doc.seed_value("F").unwrap().unwrap();
+    let _: (u32, &Option<String>, &Vec<String>, &Vec<String>, Option<f64>) = (
+        seed.flags,
+        &seed.filter,
+        &seed.sub_filters,
+        &seed.digest_methods,
+        seed.version,
+    );
+    let _: (&Vec<String>, Option<i64>, &Vec<String>) = (&seed.reasons, seed.mdp, &seed.legal_attestations);
+    let _: (bool, Option<LockDocument>, &Option<String>) =
+        (seed.add_rev_info, seed.lock_document, &seed.appearance_filter);
+    let _ = [LockDocument::True, LockDocument::False, LockDocument::Auto];
+    let flags = [
+        SeedValue::FILTER,
+        SeedValue::SUB_FILTER,
+        SeedValue::V,
+        SeedValue::REASONS,
+        SeedValue::LEGAL_ATTESTATION,
+        SeedValue::ADD_REV_INFO,
+        SeedValue::DIGEST_METHOD,
+        SeedValue::LOCK_DOCUMENT,
+        SeedValue::APPEARANCE_FILTER,
+    ];
+    assert!(seed.is_required(flags[0]));
+    let ts: &TimestampSeed = seed.timestamp.as_ref().unwrap();
+    let _: (&Option<String>, bool) = (&ts.url, ts.required);
+    let cert: &CertSeedValue = seed.cert.as_ref().unwrap();
+    let _: (u32, &Vec<String>) = (cert.flags, &cert.policy_oids);
+    let _: [&Vec<Vec<u8>>; 2] = [&cert.subjects, &cert.issuers];
+    let _: &Vec<Vec<(String, String)>> = &cert.subject_dns;
+    let _: (&Vec<String>, [&Option<String>; 2]) = (&cert.key_usages, [&cert.url, &cert.url_type]);
+    let _ = [
+        CertSeedValue::SUBJECT,
+        CertSeedValue::ISSUER,
+        CertSeedValue::OID,
+        CertSeedValue::SUBJECT_DN,
+        CertSeedValue::KEY_USAGE,
+        CertSeedValue::URL,
+    ];
+    assert!(!cert.is_required(CertSeedValue::SUBJECT));
+    let policy: &SignaturePolicy = cert.signature_policy.as_ref().unwrap();
+    let _: (&String, &Option<Vec<u8>>, &Option<String>, &Vec<String>) = (
+        &policy.oid,
+        &policy.hash_value,
+        &policy.hash_algorithm,
+        &policy.commitment_types,
+    );
+
+    struct Fixed;
+    impl Signer for Fixed {
+        fn sign(&self, _data: &pdfrs::sign::SignedData<'_>) -> pdfrs::Result<Vec<u8>> {
+            Ok(vec![1])
+        }
+    }
+    let _: pdfrs::Result<()> = Fixed.check_seed_value(&seed);
 }
 
 #[test]

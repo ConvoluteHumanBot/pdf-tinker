@@ -15,6 +15,7 @@ use super::keys::{Certificate, DigestAlgorithm, PrivateKey, crypto_err, oid};
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::sign::prepare::prepare_with;
+use crate::sign::seed::{signer_constraints, target_seed};
 use crate::sign::{SignOptions, SubFilter};
 
 /// Transport to a timestamp authority (TSA). pdfrs builds the request and
@@ -230,12 +231,35 @@ impl TimestampClient for LocalTimestampAuthority {
 ///
 /// Allowed on certified documents that permit no changes (DocMDP P = 1):
 /// ISO 32000-2 Table 257 does not count document timestamps as changes.
+///
+/// In an existing field with a seed value, a required `/DigestMethod`
+/// replaces `digest` when that is not listed; required certificate
+/// constraints, a signature policy and `/AddRevInfo` cannot be met by a
+/// document timestamp ([`Error::SeedValue`]).
 pub fn timestamp_document(
     doc: &Document<'_>,
     client: &dyn TimestampClient,
     digest: DigestAlgorithm,
     options: &SignOptions,
 ) -> Result<Vec<u8>> {
+    let digest = match target_seed(doc, options)? {
+        Some(seed) => {
+            // A document timestamp is itself a timestamp: /TimeStamp is met.
+            let open: Vec<&str> = signer_constraints(&seed)
+                .into_iter()
+                .filter(|c| !matches!(*c, "TimeStamp" | "DigestMethod"))
+                .collect();
+            if !open.is_empty() {
+                return Err(Error::SeedValue(format!(
+                    "the field requires {}, which a document timestamp cannot meet",
+                    open.join(", ")
+                )));
+            }
+            // The TSA's key type is unknown here: apply the rule as for RSA.
+            super::constraints::digest(&seed, digest, super::KeyAlgorithm::Rsa)?
+        }
+        None => digest,
+    };
     let reserved = options.reserved_size.unwrap_or(super::cms::TIMESTAMP_RESERVE);
     let prepared = prepare_with(doc, options, SubFilter::EtsiRfc3161, reserved)?;
     let hashed = digest.digest(prepared.signed_data().parts());

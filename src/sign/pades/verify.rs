@@ -217,13 +217,52 @@ fn find_signer(certs: &[Certificate], sid: &SignerIdentifier) -> Option<Certific
 
 /// Verifies `signature` of `info` over `message` with `cert`'s public key.
 fn check_signature(cert: &Certificate, info: &SignerInfo, message: &[u8], digest: DigestAlgorithm) -> Result<bool> {
+    verify_with_key(
+        &cert.public_key_der()?,
+        info.signature_algorithm.oid,
+        info.signature.as_bytes(),
+        message,
+        digest,
+    )
+}
+
+/// `true` if `parent` issued `child`: the names chain and `parent`'s key
+/// verifies `child`'s signature.
+pub(crate) fn issued_by(child: &Certificate, parent: &Certificate) -> bool {
+    let (c, p) = (child.x509(), parent.x509());
+    if c.tbs_certificate.issuer != p.tbs_certificate.subject {
+        return false;
+    }
+    let (Ok(tbs), Ok(spki), Some(sig)) = (
+        c.tbs_certificate.to_der(),
+        parent.public_key_der(),
+        c.signature.as_bytes(),
+    ) else {
+        return false;
+    };
+    let alg = c.signature_algorithm.oid;
+    let digest = match alg {
+        oid::SHA384_WITH_RSA => DigestAlgorithm::Sha384,
+        oid::SHA512_WITH_RSA => DigestAlgorithm::Sha512,
+        _ => DigestAlgorithm::Sha256,
+    };
+    verify_with_key(&spki, alg, sig, &tbs, digest).unwrap_or(false)
+}
+
+/// Verifies the signature value `sig` over `message` with the public key
+/// `spki` (DER) for the signature algorithm `alg`. `digest` is the hash for
+/// RSA (whose plain `rsaEncryption` identifier does not name it).
+fn verify_with_key(
+    spki: &[u8],
+    alg: const_oid::ObjectIdentifier,
+    sig: &[u8],
+    message: &[u8],
+    digest: DigestAlgorithm,
+) -> Result<bool> {
     use signature::Verifier;
     use signature::hazmat::PrehashVerifier;
     use spki::DecodePublicKey;
 
-    let spki = cert.public_key_der()?;
-    let sig = info.signature.as_bytes();
-    let alg = info.signature_algorithm.oid;
     let rsa_algs = [
         oid::RSA_ENCRYPTION,
         oid::SHA256_WITH_RSA,
@@ -231,7 +270,7 @@ fn check_signature(cert: &Certificate, info: &SignerInfo, message: &[u8], digest
         oid::SHA512_WITH_RSA,
     ];
     if rsa_algs.contains(&alg) {
-        let key = rsa::RsaPublicKey::from_public_key_der(&spki).map_err(crypto_err)?;
+        let key = rsa::RsaPublicKey::from_public_key_der(spki).map_err(crypto_err)?;
         let sig = rsa::pkcs1v15::Signature::try_from(sig).map_err(crypto_err)?;
         let ok = match digest {
             DigestAlgorithm::Sha256 => rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(key).verify(message, &sig),
@@ -247,11 +286,11 @@ fn check_signature(cert: &Certificate, info: &SignerInfo, message: &[u8], digest
         other => return Err(Error::Crypto(format!("unsupported signature algorithm {other}"))),
     };
     let hash = ec_digest.digest(&[message]);
-    if let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(&spki) {
+    if let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(spki) {
         let sig = p256::ecdsa::Signature::from_der(sig).map_err(crypto_err)?;
         return Ok(key.verify_prehash(&hash, &sig).is_ok());
     }
-    if let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(&spki) {
+    if let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(spki) {
         let sig = p384::ecdsa::Signature::from_der(sig).map_err(crypto_err)?;
         return Ok(key.verify_prehash(&hash, &sig).is_ok());
     }

@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use super::date::pdf_date;
-use super::read;
 use super::{DocMdpPermissions, SignOptions, SignedData, SubFilter, appearance};
+use super::{read, seed};
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::geom::Rect;
@@ -132,6 +132,14 @@ impl<'a> PreparedSignature<'a> {
 /// no changes accepts only document timestamps ([`Error::NotPermitted`]),
 /// and a certification must be the document's first signature.
 ///
+/// When filling an existing field, its seed value (`/SV`, see
+/// [`SeedValue`](super::SeedValue)) is honoured as far as the signature
+/// dictionary and the document go (handler, encoding, reasons, MDP, legal
+/// attestations, locking, named appearances); its signer constraints
+/// (certificate, digest, timestamp, revocation information, signature
+/// policy) are the caller's to meet here, since no signer is known: [`sign`](super::sign)
+/// and `pades::sign` check them.
+///
 /// Without an explicit [`SignOptions::reserved_size`], 16384 bytes are
 /// reserved (no signer is known here; [`sign`](super::sign) sizes the space
 /// from the signer's estimate).
@@ -156,6 +164,14 @@ pub(crate) fn prepare_with<'a>(
     let mut update = IncrementalUpdate::new(doc)?;
 
     let target = if options.create_field {
+        // ISO 32000-2 12.7.5.5: in PDF 2.0, "signature fields shall never
+        // refer to more than one annotation" (PDF 1.x allows it).
+        if !options.additional_widgets.is_empty() && read::is_pdf_2(doc) {
+            return Err(Error::InvalidInput(
+                "PDF 2.0 signature fields have a single widget (ISO 32000-2 12.7.5.5): \
+                 sign once per place instead of using additional widgets",
+            ));
+        }
         let name = new_field_name(doc, options)?;
         let page = doc.page(options.page)?;
         let page_id = page
@@ -198,33 +214,61 @@ pub(crate) fn prepare_with<'a>(
              and validation data can be added",
         ));
     }
+    // The seed value of an existing field (ISO 32000-2 12.7.5.5): the
+    // constraints about the signature dictionary and the document.
+    let (seed, lock_p) = match &target {
+        Target::Existing(field) => (
+            seed::of_field(doc, &field.dict),
+            read::lock_permissions(doc, &field.dict),
+        ),
+        Target::New(..) => (None, None),
+    };
+    let plan = seed::plan(seed.as_ref(), options, sub_filter, lock_p)?;
+    let adjusted;
+    let options = if plan.omit_reason && options.reason.is_some() {
+        adjusted = SignOptions {
+            reason: None,
+            ..options.clone()
+        };
+        &adjusted
+    } else {
+        options
+    };
 
     let sig_id = update.allocate();
     let time = options.signing_time.unwrap_or_else(std::time::SystemTime::now);
     let mut catalog = doc.catalog()?;
-    let mut catalog_changed = match target {
+    // The lock the signature carries as a FieldMDP reference.
+    let (mut catalog_changed, lock) = match target {
         Target::Existing(ref field) => {
             // A document timestamp never gets an appearance.
             let appearance = options.appearance.as_ref().filter(|_| !is_timestamp);
-            fill_field(
+            let lock = fill_field(
                 doc,
                 &mut update,
                 field,
                 appearance,
                 default_lines(options, time),
                 sig_id,
+                plan.lock,
             )?;
-            set_sig_flags(doc, &mut update, &mut catalog)
+            (
+                set_sig_flags(doc, &mut update, &mut catalog),
+                lock.filter(|_| !is_timestamp),
+            )
         }
         Target::New(ref name, ref page, page_id) => {
+            // `plan` refuses to lock with a document timestamp.
+            let lock_id = plan.lock.then(|| update.add(Object::Dictionary(new_lock())));
             let field_id = if is_timestamp {
                 timestamp_field(doc, &mut update, options, name, sig_id, (page, page_id))?
             } else if options.additional_widgets.is_empty() {
-                single_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), time)
+                single_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), time, lock_id)
             } else {
-                multi_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), time)?
+                multi_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), time, lock_id)?
             };
-            add_to_acroform(doc, &mut update, &mut catalog, field_id)
+            let lock = lock_id.and_then(|_| read::lock_params(doc, &new_lock()));
+            (add_to_acroform(doc, &mut update, &mut catalog, field_id), lock)
         }
     };
     if options.certification.is_some() {
@@ -240,11 +284,6 @@ pub(crate) fn prepare_with<'a>(
         update.set(root_id, Object::Dictionary(catalog));
     }
 
-    // Filling a locked field: the signature carries the lock (FieldMDP).
-    let lock = match &target {
-        Target::Existing(field) if !is_timestamp => read::field_lock(doc, &field.dict),
-        _ => None,
-    };
     let (body, contents_at, byte_range_at) =
         signature_body(options, sub_filter, capacity, time, lock.as_ref(), root_id);
     update.set_raw(sig_id, body);
@@ -337,6 +376,8 @@ fn existing_field<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<read:
 /// gives every widget of the field (itself if merged, or its `/Kids`
 /// without `/T`) that appearance sized to its own `/Rect`. Zero-size
 /// widgets and, without an appearance, all widgets are left untouched.
+/// With `lock`, the field's lock dictionary locks the document
+/// ([`lock_field`]). Returns the field's lock, if any.
 fn fill_field<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
@@ -344,12 +385,18 @@ fn fill_field<'a>(
     appearance: Option<&appearance::Appearance>,
     lines: Vec<String>,
     sig_id: ObjId,
-) -> Result<()> {
+    lock: bool,
+) -> Result<Option<read::FieldLock>> {
     let field_id = field
         .id
         .ok_or(Error::InvalidInput("the signature field is not an indirect object"))?;
     let mut dict = field.dict.clone();
     dict.insert(key("V"), Object::Reference(sig_id));
+    let lock = if lock {
+        lock_field(doc, update, &mut dict)
+    } else {
+        read::field_lock(doc, &field.dict)
+    };
     if let Some(look) = appearance {
         let mut looks = Looks {
             look,
@@ -396,7 +443,56 @@ fn fill_field<'a>(
         }
     }
     update.set(field_id, Object::Dictionary(dict));
-    Ok(())
+    Ok(lock)
+}
+
+/// A new lock dictionary that locks the document: all fields, and no
+/// changes at all after the signature (`/P 1`, PDF 2.0).
+fn new_lock() -> Dict<'static> {
+    let mut lock = Dict::new();
+    lock.insert(key("Type"), name("SigFieldLock"));
+    lock.insert(key("Action"), name("All"));
+    lock.insert(key("P"), Object::Integer(1));
+    lock
+}
+
+/// Makes the field's signature lock the document (ISO 32000-2 Table 236:
+/// `/P 1` in the field's lock dictionary, whose permissions apply to every
+/// change after the signature). An existing lock keeps its `/Action` and
+/// `/Fields`; a missing or unusable one is replaced by [`new_lock`]. The
+/// lock dictionary stays an indirect object, as Table 235 requires.
+/// Returns the lock for the FieldMDP reference.
+fn lock_field<'a>(
+    doc: &Document<'a>,
+    update: &mut IncrementalUpdate<'_, 'a>,
+    field: &mut Dict<'a>,
+) -> Option<read::FieldLock> {
+    let current = field.get("Lock").cloned();
+    let existing = current
+        .as_ref()
+        .and_then(|l| doc.resolve_dict(l).ok())
+        .filter(|l| read::lock_params(doc, l).is_some());
+    let lock = match (current, existing) {
+        (Some(Object::Reference(id)), Some(mut lock)) => {
+            if read::lock_permissions(doc, field) != Some(1) {
+                lock.insert(key("P"), Object::Integer(1));
+                update.set(id, Object::Dictionary(lock.clone()));
+            }
+            lock
+        }
+        (_, existing) => {
+            // Direct (made indirect), unusable or missing.
+            let mut lock = match existing {
+                Some(lock) => lock,
+                None => new_lock(),
+            };
+            lock.insert(key("P"), Object::Integer(1));
+            let id = update.add(Object::Dictionary(lock.clone()));
+            field.insert(key("Lock"), Object::Reference(id));
+            lock
+        }
+    };
+    read::lock_params(doc, &lock)
 }
 
 /// Appearances for the widgets of an existing field: one stream per size,
@@ -494,13 +590,15 @@ fn timestamp_field<'a>(
     if !options.additional_widgets.is_empty() {
         return Err(Error::InvalidInput("a document timestamp has no appearance"));
     }
-    let field = field_dict(field_name, sig_id, page_id, Rect::default(), None);
+    let field = field_dict(field_name, sig_id, page_id, Rect::default(), None, None);
     let field_id = update.add(Object::Dictionary(field));
     add_to_page(doc, update, page, page_id, &[field_id]);
     Ok(field_id)
 }
 
-/// A new field with one widget: a merged field and widget dictionary.
+/// A new field with one widget: a merged field and widget dictionary, with
+/// the lock dictionary `lock` if any.
+#[allow(clippy::too_many_arguments)]
 fn single_widget_field<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
@@ -509,6 +607,7 @@ fn single_widget_field<'a>(
     sig_id: ObjId,
     (page, page_id): (&Page<'a>, ObjId),
     time: std::time::SystemTime,
+    lock: Option<ObjId>,
 ) -> ObjId {
     let rect = options.rect.unwrap_or_default();
     let mut image = None;
@@ -523,6 +622,7 @@ fn single_widget_field<'a>(
         page_id,
         rect,
         Some(appearance),
+        lock,
     )));
     add_to_page(doc, update, page, page_id, &[field_id]);
     field_id
@@ -584,7 +684,14 @@ fn empty_appearance(rect: Rect) -> Object<'static> {
 }
 
 /// The merged signature field and widget annotation.
-fn field_dict(field_name: &str, sig: ObjId, page: ObjId, rect: Rect, appearance: Option<ObjId>) -> Dict<'static> {
+fn field_dict(
+    field_name: &str,
+    sig: ObjId,
+    page: ObjId,
+    rect: Rect,
+    appearance: Option<ObjId>,
+    lock: Option<ObjId>,
+) -> Dict<'static> {
     let mut field = Dict::new();
     field.insert(key("Type"), name("Annot"));
     field.insert(key("Subtype"), name("Widget"));
@@ -594,6 +701,9 @@ fn field_dict(field_name: &str, sig: ObjId, page: ObjId, rect: Rect, appearance:
     // Then the widget entries after /Type and /Subtype (same key order as always).
     for (k, v) in widget_dict(page, rect, appearance).iter().skip(2) {
         field.insert(k.clone(), v.clone());
+    }
+    if let Some(lock) = lock {
+        field.insert(key("Lock"), Object::Reference(lock));
     }
     field
 }
@@ -621,6 +731,7 @@ fn widget_dict(page: ObjId, rect: Rect, appearance: Option<ObjId>) -> Dict<'stat
 /// The first widget is [`SignOptions::page`] / [`SignOptions::rect`], then
 /// [`SignOptions::additional_widgets`]. Appearances of the same size, and
 /// the image, are written once and shared. Returns the field id.
+#[allow(clippy::too_many_arguments)]
 fn multi_widget_field<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
@@ -629,6 +740,7 @@ fn multi_widget_field<'a>(
     sig_id: ObjId,
     first_page: (&Page<'a>, ObjId),
     time: std::time::SystemTime,
+    lock: Option<ObjId>,
 ) -> Result<ObjId> {
     let field_id = update.allocate();
     let lines = default_lines(options, time);
@@ -679,6 +791,9 @@ fn multi_widget_field<'a>(
     field.insert(key("T"), text_string(field_name));
     field.insert(key("V"), Object::Reference(sig_id));
     field.insert(key("Kids"), Object::Array(kids));
+    if let Some(lock) = lock {
+        field.insert(key("Lock"), Object::Reference(lock));
+    }
     update.set(field_id, Object::Dictionary(field));
     for (_, page, page_id, widgets) in &pages {
         add_to_page(doc, update, page, *page_id, widgets);

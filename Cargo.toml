@@ -118,6 +118,10 @@ name = "signing"
 required-features = ["sign", "text"]
 
 [[test]]
+name = "seed_values"
+required-features = ["sign", "text"]
+
+[[test]]
 name = "pades"
 required-features = ["pades", "text"]
 

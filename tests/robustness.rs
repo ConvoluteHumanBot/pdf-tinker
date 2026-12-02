@@ -49,13 +49,18 @@ fn exercise(data: &[u8]) {
             let reread = Document::parse(&signed).expect("signed output with widgets parses");
             let _ = reread.signatures();
         }
-        // Filling an existing field (the usual names of empty fields).
+        // Filling an existing field (the usual names of empty fields), with
+        // its seed value, and locking the document.
         for name in ["Signature1", "Signature2", "Approvals.Manager"] {
+            let _ = doc.seed_value(name);
             let existing = options.clone().with_create_field(false).with_field_name(name);
-            if let Ok(prepared) = pdfrs::sign::prepare(&doc, &existing) {
-                let signed = prepared.embed(&[1]).expect("fits the reserved space");
-                let reread = Document::parse(&signed).expect("signed existing field parses");
-                let _ = reread.signatures();
+            for existing in [existing.clone(), existing.with_lock_document(true)] {
+                if let Ok(prepared) = pdfrs::sign::prepare(&doc, &existing) {
+                    let signed = prepared.embed(&[1]).expect("fits the reserved space");
+                    let reread = Document::parse(&signed).expect("signed existing field parses");
+                    let _ = reread.signatures();
+                    let _ = reread.docmdp_permissions();
+                }
             }
         }
         #[cfg(feature = "pades")]
@@ -113,11 +118,25 @@ fn seeds() -> Vec<Vec<u8>> {
     embedded.set(tree, &format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
     embedded.root(catalog);
 
+    // An empty signature field with a seed value and a field lock.
+    let form = document_with_empty_signature_fields_and(
+        &[(
+            "Signature1",
+            [50.0, 50.0, 250.0, 110.0],
+            "/SV 8 0 R /Lock << /Type /SigFieldLock /Action /Include /Fields [(Signature1)] >>",
+        )],
+        &["<< /Type /SV /Ff 8 /Reasons [(.)] /MDP << /P 0 >> /LockDocument /auto \
+           /Cert << /Ff 8 /SubjectDN [<< /CN (Alice) >>] /KeyUsage [(1X)] /SignaturePolicyOID (1.2.3) >> >>"],
+        false,
+    );
+
     vec![
         builder.build(),
         builder.build_compressed(),
         type0.build(),
         type0.build_compressed(),
+        form,
+        // Last: `embedded_program_seed_extracts_text` checks it.
         embedded.build(),
     ]
 }

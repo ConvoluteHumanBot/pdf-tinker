@@ -45,6 +45,7 @@
 //! ```
 
 mod cms;
+mod constraints;
 mod keys;
 mod ltv;
 #[cfg(feature = "pkcs11")]
@@ -63,23 +64,53 @@ pub use verify::{TimestampReport, VerificationReport, verify};
 use crate::document::Document;
 use crate::error::Result;
 use crate::sign::prepare::prepare_with;
-use crate::sign::{Output, SignOptions, SignatureInfo};
+use crate::sign::seed::target_seed;
+use crate::sign::{Output, SignOptions, SignatureInfo, SignedData, Signer};
+use cms::Profile;
 use keys::Hasher;
 
 /// Signs `doc` with `signer`, setting the `/SubFilter` from the signer's
 /// format. Unless [`SignOptions::reserved_size`] is set, exactly
 /// [`CmsSigner::estimated_size`] bytes are reserved for the signature.
+///
+/// Signing an existing field with a seed value (`/SV`) adapts the encoding,
+/// digest and signature policy to it and checks the certificate (see
+/// [`CmsSigner`]); [`Error::SeedValue`](crate::Error::SeedValue) when a
+/// required constraint cannot be met.
 pub fn sign(doc: &Document<'_>, options: &SignOptions, signer: &CmsSigner) -> Result<Vec<u8>> {
-    let reserved = options.reserved_size.unwrap_or_else(|| signer.estimated_size());
-    crate::sign::sign_with(doc, options, signer.sub_filter(), reserved, signer, Output::Document)
+    sign_seeded(doc, options, signer, Output::Document)
 }
 
 /// Like [`sign`], but returns only the new revision: the bytes to append to
 /// the original document (see [`crate::sign::sign_appended`]). The original
 /// bytes are not copied.
 pub fn sign_appended(doc: &Document<'_>, options: &SignOptions, signer: &CmsSigner) -> Result<Vec<u8>> {
-    let reserved = options.reserved_size.unwrap_or_else(|| signer.estimated_size());
-    crate::sign::sign_with(doc, options, signer.sub_filter(), reserved, signer, Output::Appended)
+    sign_seeded(doc, options, signer, Output::Appended)
+}
+
+fn sign_seeded(doc: &Document<'_>, options: &SignOptions, signer: &CmsSigner, output: Output) -> Result<Vec<u8>> {
+    let profile = signer.profile_for(target_seed(doc, options)?.as_ref())?;
+    let reserved = options
+        .reserved_size
+        .unwrap_or_else(|| signer.estimated_size_with(&profile));
+    let seeded = Seeded {
+        signer,
+        profile: &profile,
+    };
+    crate::sign::sign_with(doc, options, profile.sub_filter(), reserved, &seeded, output)
+}
+
+/// A [`CmsSigner`] signing with a profile adapted to a seed value.
+struct Seeded<'s> {
+    signer: &'s CmsSigner,
+    profile: &'s Profile,
+}
+
+impl Signer for Seeded<'_> {
+    fn sign(&self, data: &SignedData<'_>) -> Result<Vec<u8>> {
+        let digest = self.profile.digest.digest(data.parts());
+        self.signer.sign_digest_with(self.profile, &digest)
+    }
 }
 
 /// Adds several signatures in one go, one incremental revision each, in
@@ -129,12 +160,15 @@ fn next_revision(
     signer: &CmsSigner,
     running: &mut Vec<(DigestAlgorithm, Hasher, usize)>,
 ) -> Result<Vec<u8>> {
-    let reserved = options.reserved_size.unwrap_or_else(|| signer.estimated_size());
-    let prepared = prepare_with(current, options, signer.sub_filter(), reserved)?;
+    let profile = signer.profile_for(target_seed(current, options)?.as_ref())?;
+    let reserved = options
+        .reserved_size
+        .unwrap_or_else(|| signer.estimated_size_with(&profile));
+    let prepared = prepare_with(current, options, profile.sub_filter(), reserved)?;
 
     // Bring the running state up to the end of the current document (only
     // the revisions added since this algorithm was last used).
-    let algorithm = signer.digest_algorithm();
+    let algorithm = profile.digest;
     let slot = match running.iter().position(|(a, ..)| *a == algorithm) {
         Some(slot) => slot,
         None => {
@@ -153,7 +187,7 @@ fn next_revision(
     for part in signed.parts().iter().skip(1) {
         digest.update(part);
     }
-    let signature = signer.sign_digest(&digest.finalize())?;
+    let signature = signer.sign_digest_with(&profile, &digest.finalize())?;
     prepared.embed_appended(&signature)
 }
 

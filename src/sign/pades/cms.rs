@@ -13,10 +13,11 @@ use der::{Any, Decode, Encode, Sequence};
 use spki::AlgorithmIdentifierOwned;
 use x509_cert::attr::Attribute;
 
+use super::constraints;
 use super::keys::{Certificate, DigestAlgorithm, KeyAlgorithm, RawSigner, crypto_err, oid};
 use super::timestamp::{self, TimestampClient};
 use crate::error::{Error, Result};
-use crate::sign::{SignedData as PdfSignedData, Signer, SubFilter};
+use crate::sign::{SeedValue, SignaturePolicy, SignedData as PdfSignedData, Signer, SubFilter};
 
 /// `SigningCertificateV2` (RFC 5035), binding the signer certificate to the
 /// signature (required by CAdES / PAdES).
@@ -154,6 +155,78 @@ pub(crate) fn build_signed_data(
     .map_err(crypto_err)
 }
 
+/// `SignaturePolicyId` (ETSI EN 319 122-1 5.2.9.1), without qualifiers:
+/// the `signaturePolicyId` choice of `SignaturePolicyIdentifier`.
+#[derive(Clone, Debug, Sequence)]
+struct SignaturePolicyId {
+    sig_policy_id: ObjectIdentifier,
+    sig_policy_hash: OtherHashAlgAndValue,
+}
+
+#[derive(Clone, Debug, Sequence)]
+struct OtherHashAlgAndValue {
+    hash_algorithm: AlgorithmIdentifierOwned,
+    hash_value: OctetString,
+}
+
+/// The `signature-policy-identifier` attribute for a seed value's signature
+/// policy (ISO 32000-2 Table 238). Without `SignaturePolicyHashValue` the
+/// hash value is empty: the ISO note says its absence does not preclude a
+/// PAdES-EPES signature.
+pub(crate) fn signature_policy_attr(policy: &SignaturePolicy) -> Result<Attribute> {
+    let invalid = |what: String| Error::SeedValue(what);
+    let policy_oid = ObjectIdentifier::new(policy.oid.trim())
+        .map_err(|_| invalid(format!("invalid signature policy OID {:?}", policy.oid)))?;
+    let hash_algorithm = match (policy.hash_algorithm.as_deref(), &policy.hash_value) {
+        (Some(name), _) => match name.to_ascii_uppercase().as_str() {
+            "SHA1" => oid::SHA1,
+            "RIPEMD160" => oid::RIPEMD160,
+            other => DigestAlgorithm::from_name(other)
+                .map(DigestAlgorithm::oid)
+                .ok_or_else(|| invalid(format!("unknown signature policy hash algorithm {name}")))?,
+        },
+        (None, None) => oid::SHA256,
+        (None, Some(_)) => {
+            return Err(invalid(
+                "the signature policy hash value has no SignaturePolicyHashAlgorithm".to_owned(),
+            ));
+        }
+    };
+    let value = SignaturePolicyId {
+        sig_policy_id: policy_oid,
+        sig_policy_hash: OtherHashAlgAndValue {
+            hash_algorithm: AlgorithmIdentifierOwned {
+                oid: hash_algorithm,
+                parameters: None,
+            },
+            hash_value: OctetString::new(policy.hash_value.clone().unwrap_or_default()).map_err(crypto_err)?,
+        },
+    };
+    attribute(oid::SIG_POLICY_ID, any(&value)?)
+}
+
+/// How one signature is made: the signer's settings, possibly adapted to
+/// the field's seed value ([`CmsSigner::profile_for`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Profile {
+    pub(crate) digest: DigestAlgorithm,
+    /// PAdES/CAdES (`true`) or PKCS#7.
+    pub(crate) pades: bool,
+    /// A `signature-policy-identifier` attribute to add.
+    pub(crate) policy: Option<Attribute>,
+}
+
+impl Profile {
+    /// The `/SubFilter` of signatures made with this profile.
+    pub(crate) fn sub_filter(&self) -> SubFilter {
+        if self.pades {
+            SubFilter::EtsiCadesDetached
+        } else {
+            SubFilter::AdbePkcs7Detached
+        }
+    }
+}
+
 /// `SigningCertificateV2` attribute for `cert`.
 pub(crate) fn signing_certificate_attr(cert: &Certificate, digest: DigestAlgorithm) -> Result<Attribute> {
     let value = SigningCertificateV2 {
@@ -173,6 +246,23 @@ pub(crate) fn signing_certificate_attr(cert: &Certificate, digest: DigestAlgorit
 /// dictionary). With [`CmsSigner::pades`]`(false)` it produces a classic
 /// `adbe.pkcs7.detached` signature with a `signing-time` attribute.
 /// Adding a [`TimestampClient`] embeds a signature timestamp (PAdES B-T).
+///
+/// Signing an existing field with a seed value (`/SV`) through
+/// [`pades::sign`](super::sign) adapts the signature to it (ISO 32000-2
+/// Tables 237 and 238):
+///
+/// - **encoding**: the first listed `/SubFilter` it produces is used, even
+///   over [`CmsSigner::pades`];
+/// - **digest**: a required `/DigestMethod` replaces the configured digest
+///   when that is not listed (SHA-256, then SHA-384, then SHA-512);
+/// - **signature policy** (PDF 2.0 `SignaturePolicyOID`): a CAdES
+///   `signature-policy-identifier` attribute is added (PAdES-EPES).
+///
+/// and refuses ([`Error::SeedValue`]) a certificate that breaks a required
+/// `/Cert` constraint (`Subject`, `Issuer` checked by signature, `OID`,
+/// `SubjectDN`, `KeyUsage`), a required `/TimeStamp` without
+/// [`CmsSigner::with_timestamp`], and a required `/AddRevInfo` (revocation
+/// information inside the signature is not supported).
 pub struct CmsSigner {
     key: Box<dyn RawSigner>,
     chain: Vec<Certificate>,
@@ -229,11 +319,52 @@ impl CmsSigner {
 
     /// The `/SubFilter` matching this signer's format.
     pub fn sub_filter(&self) -> SubFilter {
-        if self.pades {
-            SubFilter::EtsiCadesDetached
-        } else {
-            SubFilter::AdbePkcs7Detached
+        self.configured().sub_filter()
+    }
+
+    /// The signer's own settings.
+    fn configured(&self) -> Profile {
+        Profile {
+            digest: self.digest,
+            pades: self.pades,
+            policy: None,
         }
+    }
+
+    /// The settings for a signature on a field with this seed value: see the
+    /// type's documentation. Errors when the signer cannot meet a required
+    /// constraint.
+    pub(crate) fn profile_for(&self, seed: Option<&SeedValue>) -> Result<Profile> {
+        let mut profile = self.configured();
+        let Some(seed) = seed else {
+            return Ok(profile);
+        };
+        if let Some(pades) = constraints::encoding(seed)? {
+            profile.pades = pades;
+        }
+        profile.digest = constraints::digest(seed, self.digest, self.key.algorithm())?;
+        if let Some(ts) = seed.timestamp.as_ref().filter(|t| t.required) {
+            if self.timestamp.is_none() {
+                let tsa = ts.url.as_deref().map(|u| format!(" (TSA: {u})")).unwrap_or_default();
+                return Err(Error::SeedValue(format!(
+                    "the field requires a signature timestamp{tsa}: add one with CmsSigner::with_timestamp"
+                )));
+            }
+        }
+        if seed.add_rev_info && seed.is_required(SeedValue::ADD_REV_INFO) {
+            return Err(Error::SeedValue(
+                "the field requires revocation information inside the signature (AddRevInfo), which pdfrs \
+                 cannot add"
+                    .to_owned(),
+            ));
+        }
+        if let Some(cert) = &seed.cert {
+            constraints::check_certificate(cert, &self.chain)?;
+            if let Some(policy) = &cert.signature_policy {
+                profile.policy = Some(signature_policy_attr(policy)?);
+            }
+        }
+        Ok(profile)
     }
 
     /// An upper bound for the signature size, to reserve in the document.
@@ -244,14 +375,19 @@ impl CmsSigner {
     /// timestamp, whose token size depends on the authority (it carries the
     /// TSA's own certificates), 12288 bytes are added.
     pub fn estimated_size(&self) -> usize {
+        self.estimated_size_with(&self.configured())
+    }
+
+    /// [`CmsSigner::estimated_size`] for signatures made with `profile`.
+    pub(crate) fn estimated_size_with(&self, profile: &Profile) -> usize {
         let probe = SizeProbe {
             algorithm: self.key.algorithm(),
             len: self.key.max_signature_len(),
         };
-        let digest = self.digest.digest(&[]);
+        let digest = profile.digest.digest(&[]);
         let exact = self
-            .signed_attributes()
-            .and_then(|extra| self.build(&probe, &digest, extra, None))
+            .signed_attributes(profile)
+            .and_then(|extra| self.build(profile, &probe, &digest, extra, None))
             .map(|der| der.len())
             // Unreachable in practice (the real signature would fail the same
             // way); a generous bound keeps signing possible.
@@ -261,18 +397,21 @@ impl CmsSigner {
     }
 
     /// Signer-specific signed attributes: `signing-certificate-v2` (PAdES)
-    /// or `signing-time` (PKCS#7).
-    fn signed_attributes(&self) -> Result<Vec<Attribute>> {
-        Ok(if self.pades {
-            vec![signing_certificate_attr(&self.chain[0], self.digest)?]
+    /// or `signing-time` (PKCS#7), and the profile's signature policy.
+    fn signed_attributes(&self, profile: &Profile) -> Result<Vec<Attribute>> {
+        let mut attrs = if profile.pades {
+            vec![signing_certificate_attr(&self.chain[0], profile.digest)?]
         } else {
             let time = x509_cert::time::Time::try_from(SystemTime::now()).map_err(crypto_err)?;
             vec![attribute(oid::SIGNING_TIME, any(&time)?)?]
-        })
+        };
+        attrs.extend(profile.policy.clone());
+        Ok(attrs)
     }
 
     fn build(
         &self,
+        profile: &Profile,
         key: &dyn RawSigner,
         digest: &[u8],
         extra: Vec<Attribute>,
@@ -281,7 +420,7 @@ impl CmsSigner {
         build_signed_data(
             key,
             &self.chain,
-            self.digest,
+            profile.digest,
             &Content {
                 content_type: oid::ID_DATA,
                 econtent: None,
@@ -324,16 +463,17 @@ impl RawSigner for SizeProbe {
 }
 
 impl CmsSigner {
-    /// The digest algorithm of the document hash.
-    pub(crate) fn digest_algorithm(&self) -> DigestAlgorithm {
-        self.digest
+    /// Signs an already computed document digest (made with the configured
+    /// digest algorithm).
+    pub(crate) fn sign_digest(&self, digest: &[u8]) -> Result<Vec<u8>> {
+        self.sign_digest_with(&self.configured(), digest)
     }
 
-    /// Signs an already computed document digest (made with
-    /// [`CmsSigner::digest_algorithm`]).
-    pub(crate) fn sign_digest(&self, digest: &[u8]) -> Result<Vec<u8>> {
-        let extra = self.signed_attributes()?;
-        self.build(self.key.as_ref(), digest, extra, self.timestamp.as_deref())
+    /// Signs an already computed document digest (made with the profile's
+    /// digest algorithm) with `profile`.
+    pub(crate) fn sign_digest_with(&self, profile: &Profile, digest: &[u8]) -> Result<Vec<u8>> {
+        let extra = self.signed_attributes(profile)?;
+        self.build(profile, self.key.as_ref(), digest, extra, self.timestamp.as_deref())
     }
 }
 
@@ -344,5 +484,25 @@ impl Signer for CmsSigner {
 
     fn estimated_size(&self) -> Option<usize> {
         Some(CmsSigner::estimated_size(self))
+    }
+
+    /// Checks the seed value as [`pades::sign`](super::sign) does, but
+    /// without adapting the signature: through the generic
+    /// [`sign`](crate::sign::sign) the configured digest must already be
+    /// acceptable and a signature policy cannot be added.
+    fn check_seed_value(&self, seed: &SeedValue) -> Result<()> {
+        let profile = self.profile_for(Some(seed))?;
+        if profile.digest != self.digest {
+            return Err(Error::SeedValue(format!(
+                "the field requires a {} digest: configure it with CmsSigner::with_digest, or sign with pades::sign",
+                profile.digest.name()
+            )));
+        }
+        if profile.policy.is_some() {
+            return Err(Error::SeedValue(
+                "the field requires a signature policy: sign with pades::sign".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }

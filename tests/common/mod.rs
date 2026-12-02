@@ -374,6 +374,17 @@ pub fn text_document(pages: &[&str]) -> PdfBuilder {
 /// a merged field and widget with a placeholder appearance, listed in the
 /// page's `/Annots` and the AcroForm. `compressed` selects the layout.
 pub fn document_with_empty_signature_fields(fields: &[(&str, [f64; 4], &str)], compressed: bool) -> Vec<u8> {
+    document_with_empty_signature_fields_and(fields, &[], compressed)
+}
+
+/// [`document_with_empty_signature_fields`] plus extra objects, numbered
+/// from `7 + fields.len()` in order (for indirect `/SV` or `/Lock`
+/// dictionaries).
+pub fn document_with_empty_signature_fields_and(
+    fields: &[(&str, [f64; 4], &str)],
+    objects: &[&str],
+    compressed: bool,
+) -> Vec<u8> {
     let mut b = text_document(&["BT /F1 12 Tf 72 720 Td (Contract text) Tj ET"]);
     let page = 5; // catalog, tree, font, content, page
     let placeholder = b.add_stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", b"");
@@ -384,6 +395,9 @@ pub fn document_with_empty_signature_fields(fields: &[(&str, [f64; 4], &str)], c
              /P {page} 0 R /AP << /N {placeholder} 0 R >> {extra} >>"
         ));
         refs.push(format!("{field} 0 R"));
+    }
+    for object in objects {
+        b.add(object);
     }
     let refs = refs.join(" ");
     b.set(

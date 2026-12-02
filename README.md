@@ -139,7 +139,7 @@ cargo run --release --features pades --example verify -- file.pdf   # verify sig
 | Signature preparation: signature field + widget (invisible or with a rectangle), `/Sig` dictionary, `/Contents` placeholder, exact `/ByteRange`; `adbe.pkcs7.detached` or `ETSI.CAdES.detached` | ✅ |
 | Pluggable signing (`sign::Signer` trait, `sign::sign`, or `prepare` + `embed` in two steps for remote/HSM signing) | ✅ |
 | Appended output (`sign_appended`, `pades::sign_appended`, `embed_appended`, `IncrementalUpdate::write_appended`): only the new revision, to append to the original file; the original is never copied, so peak memory stays at about the input size | ✅ |
-| One signature shown in several places (`SignOptions::with_additional_widget`): signed once, one widget per place in the field's `/Kids`, on any pages; the image and same-size appearances are stored once | ✅ |
+| One signature shown in several places (`SignOptions::with_additional_widget`): signed once, one widget per place in the field's `/Kids`, on any pages; the image and same-size appearances are stored once. PDF 1.x only: PDF 2.0 allows one widget per signature field (ISO 32000-2 12.7.5.5), so it is refused there (`Error::InvalidInput`); sign once per place instead | ✅ |
 | Several signatures in one go (`pades::sign_many`): one revision per signature, the document hashed once (running hash state per digest algorithm); output identical to repeated `pades::sign` | ✅ |
 | Reading signatures (`Document::signatures`): field tree, metadata, signature bytes, coverage (whole document / earlier revision / invalid byte range) | ✅ |
 | CMS/PAdES signatures (`pades`): PAdES baseline (`ETSI.CAdES.detached`, signing-certificate-v2) or classic `adbe.pkcs7.detached`; RSA (PKCS#1 v1.5), ECDSA P-256/P-384; SHA-256/384/512; PKCS#8 keys, PEM/DER certificates | ✅ |
@@ -153,7 +153,14 @@ cargo run --release --features pades --example verify -- file.pdf   # verify sig
 | PKCS#11 tokens (`pkcs11`): RSA and ECDSA keys on HSMs and smart cards | ✅ |
 | Signing pre-existing empty signature fields (`SignOptions::with_create_field(false)` + the field's fully qualified name), in a new revision; errors if the field is missing, not a signature field or already signed (and, when creating, if the name exists). Widgets stay in place; with an appearance, each gets it sized to its own rectangle | ✅ |
 | Field locks (FieldMDP): a filled field's `/Lock` becomes the signature's FieldMDP reference; fields locked by earlier signatures (`All` / `Include` / `Exclude`) cannot be signed | ✅ |
-| Seed values (`/SV` constraints), RSASSA-PSS, PKCS#12 key files, fetching OCSP/CRL from the network | ❌ |
+| Seed values (`/SV`, ISO 32000-2 Tables 237/238) honoured when signing a pre-existing field; read with `Document::seed_value`. Errors are `Error::SeedValue` | ✅ |
+| &nbsp;&nbsp;• signature dictionary: `/Reasons` (required list, or no reason for `[(.)]`), `/Filter`, `/SubFilter`, `/V` (up to 3), `/MDP` (approval or certification level) | ✅ |
+| &nbsp;&nbsp;• document lock: `/LockDocument` true/false/auto, also `SignOptions::with_lock_document` (sets the field lock's `/P 1`, PDF 2.0) | ✅ |
+| &nbsp;&nbsp;• `pades::sign` adapts the CMS: first listed `/SubFilter` it can produce, required `/DigestMethod`, PAdES-EPES `signature-policy-identifier` from `/SignaturePolicyOID` | ✅ |
+| &nbsp;&nbsp;• `pades::sign` checks the signer: certificate `/Subject`, `/Issuer` (chain verified by signature), `/OID` policies, `/SubjectDN`, `/KeyUsage`; required `/TimeStamp` needs a TSA | ✅ |
+| &nbsp;&nbsp;• other signers vouch through `Signer::check_seed_value`; the default refuses required signer constraints | ✅ |
+| &nbsp;&nbsp;• required `/LegalAttestation`, `/AppearanceFilter`, `/AddRevInfo` (revocation data inside a PKCS#7 signature) | ❌ refused (signing does not take place, as the spec requires) |
+| RSASSA-PSS, PKCS#12 key files, fetching OCSP/CRL from the network | ❌ |
 | Signing encrypted or repaired documents | ❌ rejected explicitly |
 
 **External validation:**
@@ -162,6 +169,7 @@ cargo run --release --features pades --example verify -- file.pdf   # verify sig
   - An invisible approval signature after a P = 2 certification is rated "form filling", which is permitted.
   - A *visible* approval signature in a **new** field after a certification is permitted by the spec (and Acrobat) but rejected by pyHanko's default policy, which is stricter on purpose (`allow_new_visible_after_certify`).
   - Visible signatures in **pre-existing** fields of a certified form pass pyHanko's default policy. pyHanko also reads back the FieldMDP lock written from the field's `/Lock`.
+  - Seed values: pyHanko's check passes, with one exception. pyHanko's own forms write `/DigestMethod` entries as strings, and its validator rejects the spec's names (`[/SHA384]`), which it compares as `/sha384`. pdfrs follows the spec (an array of names) and reads both forms. A document locked by `/LockDocument` keeps its signature valid through B-LTA updates.
 - **On the real-world corpus,** pdfrs verification agrees with pyHanko on every third-party signature, including multi-revision documents.
 - **Structure:** MuPDF opens every prepared document without repair or warnings, and pypdf reads it in strict mode without warnings.
 

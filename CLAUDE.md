@@ -75,11 +75,13 @@ src/
                       original bytes and owns only the new revision; appearance.rs: visible appearance
                       (text + JPEG); Signer trait + sign(); read.rs: Document::signatures (field tree,
                       coverage), Document::docmdp_permissions (checked in prepare_with);
-                      date.rs: PDF dates without external crates
+                      date.rs: PDF dates without external crates; seed.rs: seed values (/SV) — parsing,
+                      the signature-dictionary/lock plan used by prepare, signer_constraints
     └── pades/        (feature `pades`) keys.rs: DigestAlgorithm, RawSigner, PrivateKey (PKCS#8),
                       Certificate (wrappers: RustCrypto types never in the public API); cms.rs: SignedData
                       builder + CmsSigner (PAdES/PKCS#7); timestamp.rs: TimestampClient, token fetch/check,
                       LocalTimestampAuthority, timestamp_document; verify.rs: verification; ltv.rs: DSS/VRI;
+                      constraints.rs: signer-side /SV (encoding, digest, /Cert checks);
                       pkcs11.rs (feature `pkcs11`): Pkcs11Signer via cryptoki
 ```
 
@@ -183,7 +185,13 @@ Next (see the README roadmap):
   - **Revision contents:** only the field (`/V`), the AcroForm (only if `/SigFlags` change) and, with an appearance, the widgets (`/AP` sized to each `/Rect`, zero-size skipped). The page is not rewritten. `rect` / `additional_widgets` are rejected, `page` is ignored.
   - **FieldMDP:** the field's `/Lock` → FieldMDP signature reference (`/Action`, `/Fields`, `/Data` = catalog). `read::is_locked` refuses fields locked by earlier signatures (`NotPermitted`); a listed name also covers its descendants.
   - **External check:** pyHanko's default policy accepts visible approvals in existing fields of a certified form (`existing_fields.pdf`) and reads the FieldMDP spec back.
-- [ ] Later: certificate trust validation (chains, OCSP/CRL checking), seed values (`/SV`), RSASSA-PSS, PKCS#12.
+- [x] Seed values (`/SV`) honoured (maintainer's request, 2026-12-02; ISO 32000-2 Tables 236–238). Only for existing fields (`create_field = false`); new fields have none.
+  - **Split:** `seed::plan` (in `prepare_with`, so every path) handles what pdfrs writes: Reasons (`[(.)]` or empty + required → no `/Reason`, also not in the appearance), Filter (`Adobe.PPKLite`), SubFilter, V ≤ 3, MDP (P 0 = approval only), LockDocument. Signer-side constraints go through `Signer::check_seed_value` (the default refuses required ones); `CmsSigner` implements it, and `pades::sign`/`sign_appended`/`sign_many`/`timestamp_document` *adapt* via `CmsSigner::profile_for` (first producible SubFilter, required DigestMethod, policy attribute).
+  - **Interpretations (literal reading, documented in code):** DigestMethod is an unordered set (pdf-issues #159) and refuses only RSA keys; `/SubjectDN` and `/OID` need *every* entry (Acrobat's JS docs read SubjectDN as any-of); `/Cert /OID` only with a non-empty `/Issuer`; `/Issuer` walks the chain checking signatures; URLType other than Browser + required URL → refused; no policy hash → empty hash value (ISO note). LockDocument = lock `/P 1` + FieldMDP (an existing indirect lock is updated in place, keeping its Action), per pdf-issues #760.
+  - **Refused when required (spec: don't sign):** LegalAttestation, AppearanceFilter, AddRevInfo.
+  - **Name entries read leniently from strings** too: pyHanko writes `/DigestMethod [(SHA256)]`. Its validator compares spec names as `/sha384` and reports `seed_value_ok=False` on `seed_locked_lta.pdf`; we keep the spec form.
+- [ ] Later: certificate trust validation (chains, OCSP/CRL checking), RSASSA-PSS, PKCS#12.
+- [x] PDF 2.0 single-widget rule (maintainer's decision, 2026-12-02): ISO 32000-2 12.7.5.5 says signature fields "shall never refer to more than one annotation" (new in 2.0, absent from ISO 32000-1 12.7.4.5). `additional_widgets` on a new field is `InvalidInput` when `read::is_pdf_2` (header version, or a later catalog `/Version`); PDF 1.x keeps the feature. Existing multi-widget fields made by the form author are still filled as they are.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
