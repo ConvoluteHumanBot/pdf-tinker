@@ -39,13 +39,15 @@ pub mod pades;
 mod prepare;
 mod read;
 pub(crate) mod seed;
+mod truetype;
 
 use std::time::SystemTime;
 
-pub use appearance::{Appearance, JpegImage};
+pub use appearance::{Appearance, ImagePosition, JpegImage};
 pub use prepare::{PreparedSignature, prepare};
 pub use read::{Coverage, SignatureInfo};
 pub use seed::{CertSeedValue, LockDocument, SeedValue, SignaturePolicy, TimestampSeed};
+pub use truetype::TrueTypeFont;
 
 use crate::document::Document;
 use crate::error::{Error, Result};
@@ -251,7 +253,9 @@ pub struct SignOptions {
     /// Zero-based index of the page carrying the signature widget of a new
     /// field. Default: 0.
     pub page: usize,
-    /// Widget rectangle of a new field, in default user space. `None`
+    /// Widget rectangle of a new field, in default user space (the page's
+    /// own coordinates, before its `/Rotate` is applied for display; the
+    /// [`SignOptions::appearance`] is turned to look upright). `None`
     /// (default) creates an invisible signature. Document timestamps are
     /// always invisible (a zero-size widget without appearance).
     pub rect: Option<Rect>,
@@ -277,8 +281,9 @@ pub struct SignOptions {
     pub contact_info: Option<String>,
     /// `/M`: signing time. Default: now.
     pub signing_time: Option<SystemTime>,
-    /// Visible appearance (used when [`SignOptions::rect`] is set).
-    /// Default: `None` (empty appearance).
+    /// Visible appearance (used when [`SignOptions::rect`] is set, or for
+    /// the widgets of an existing field): only the text and image it
+    /// holds, pdfrs adds none. Default: `None` (empty appearance).
     pub appearance: Option<Appearance>,
     /// Makes this a certification signature with the given permissions.
     /// Only possible on a document with no signature yet. Default: `None`

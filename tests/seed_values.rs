@@ -176,12 +176,12 @@ fn reasons() {
     // Optional list: any reason.
     sign_ok(&form("/Reasons [(Approved)]"), &existing("Sig").with_reason("Other"));
 
-    // Required and empty, or ".": the reason is left out, also from the
-    // appearance.
+    // Required and empty, or ".": the reason is left out. The appearance
+    // shows only the caller's text.
     for sv in ["/Ff 8 /Reasons [(.)]", "/Ff 8"] {
         let look = existing("Sig")
             .with_reason("Mine")
-            .with_appearance(sign::Appearance::default());
+            .with_appearance(sign::Appearance::default().with_text("Digitally signed"));
         let signed = sign_ok(&form(sv), &look);
         let doc = Document::parse(&signed).unwrap();
         assert!(!signature(&doc).contains_key("Reason"), "{sv}");

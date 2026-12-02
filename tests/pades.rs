@@ -561,7 +561,11 @@ fn visible_appearance_with_text_and_image() {
     let options = options()
         .with_location("Torino")
         .with_rect(Rect::new(300.0, 50.0, 550.0, 110.0))
-        .with_appearance(Appearance::default().with_image(image));
+        .with_appearance(
+            Appearance::default()
+                .with_image(image)
+                .with_text("Signed by Alice\nTorino"),
+        );
     let base = contract();
     let signed = pades::sign(&Document::parse(&base).unwrap(), &options, &signer).unwrap();
     let doc = Document::parse(&signed).unwrap();
@@ -575,8 +579,10 @@ fn visible_appearance_with_text_and_image() {
     };
     let content = String::from_utf8_lossy(&doc.decode_stream(&stream).unwrap()).into_owned();
     assert!(content.contains("/Im1 Do"), "{content}");
-    assert!(content.contains("(Digitally signed by Alice) Tj"), "{content}");
-    assert!(content.contains("(Location: Torino) Tj"), "{content}");
+    // Exactly the caller's text: nothing from the signature metadata.
+    assert!(content.contains("(Signed by Alice) Tj"), "{content}");
+    assert!(content.contains("(Torino) Tj"), "{content}");
+    assert_eq!(content.matches(" Tj").count(), 2, "{content}");
     // The appearance lives in an annotation: page text is unchanged.
     assert_eq!(
         doc.extract_text().unwrap(),
@@ -724,7 +730,7 @@ fn prepared_form() -> Vec<u8> {
 
 /// Certifies the prepared form in "Author", then approves in "Approver".
 fn sign_prepared_form(author: &CmsSigner, approver: &CmsSigner) -> (Vec<u8>, Vec<u8>) {
-    let look = Appearance::default();
+    let look = Appearance::default().with_text("Signed");
     let certify = options()
         .with_create_field(false)
         .with_field_name("Author")
@@ -1144,7 +1150,7 @@ fn write_samples_for_external_validation() {
     let approval = options()
         .with_field_name("Approval")
         .with_rect(Rect::new(300.0, 50.0, 550.0, 110.0))
-        .with_appearance(Appearance::default())
+        .with_appearance(Appearance::default().with_text("Approved by Alice"))
         .with_additional_widget(0, Rect::new(300.0, 150.0, 550.0, 210.0));
     let approved = pades::sign(&Document::parse(&certified).unwrap(), &approval, &signer(false)).unwrap();
     std::fs::write(dir.join("certified_approved.pdf"), &approved).unwrap();
@@ -1175,7 +1181,11 @@ fn write_samples_for_external_validation() {
     std::fs::write(dir.join("certified_p1_lta.pdf"), &locked_lta).unwrap();
     let visible = options()
         .with_rect(Rect::new(300.0, 50.0, 550.0, 110.0))
-        .with_appearance(Appearance::default().with_image(JpegImage::from_bytes(tiny_jpeg()).unwrap()));
+        .with_appearance(
+            Appearance::default()
+                .with_image(JpegImage::from_bytes(tiny_jpeg()).unwrap())
+                .with_text("Digitally signed by Alice\nTorino"),
+        );
     std::fs::write(
         dir.join("visible.pdf"),
         pades::sign(&doc, &visible, &signer(false)).unwrap(),
@@ -1216,7 +1226,7 @@ fn write_samples_for_external_validation() {
         &Document::parse(&form).unwrap(),
         &into_sig()
             .with_reason("Approved")
-            .with_appearance(Appearance::default()),
+            .with_appearance(Appearance::default().with_text("Approved")),
         &signer(true).pades(false),
     )
     .unwrap();

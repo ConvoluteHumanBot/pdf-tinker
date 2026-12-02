@@ -711,7 +711,7 @@ fn existing_field_gets_the_appearance_on_every_widget() {
     let base = b.build();
     let doc = Document::parse(&base).unwrap();
 
-    let look = existing("Twice").with_appearance(sign::Appearance::default().with_text(vec!["Signed".into()]));
+    let look = existing("Twice").with_appearance(sign::Appearance::default().with_text("Signed"));
     let signed = sign_pdf(&base, &look);
     let doc2 = Document::parse(&signed).unwrap();
     let mut appearances = Vec::new();
@@ -881,5 +881,410 @@ fn invalid_requests() {
     assert!(matches!(
         sign::prepare(&repaired, &options()),
         Err(Error::InvalidInput(_))
+    ));
+}
+
+// ------------------------------------------------------------- appearance layout
+
+/// The normal appearance of `widget`: its `/BBox`, `/Matrix` (if any) and
+/// decoded content.
+fn appearance_parts<'a>(doc: &Document<'a>, widget: &pdfrs::Dict<'a>) -> (Vec<f64>, Option<Vec<f64>>, Vec<u8>) {
+    let ap = doc.resolve_dict(widget.get("AP").unwrap()).unwrap();
+    let Object::Stream(stream) = doc.deref(ap.get("N").unwrap()).unwrap() else {
+        panic!("/AP /N is a stream")
+    };
+    let numbers = |key: &str| {
+        let array = doc.deref(stream.dict.get(key)?).ok()?;
+        Some(
+            array
+                .as_array()?
+                .iter()
+                .filter_map(Object::as_f64)
+                .collect::<Vec<f64>>(),
+        )
+    };
+    (
+        numbers("BBox").unwrap(),
+        numbers("Matrix"),
+        doc.decode_stream(&stream).unwrap().into_owned(),
+    )
+}
+
+/// The widgets on page `index`, in `/Annots` order.
+fn page_widgets<'a>(doc: &Document<'a>, index: usize) -> Vec<pdfrs::Dict<'a>> {
+    let annots = doc
+        .deref(doc.page(index).unwrap().dict().get("Annots").unwrap())
+        .unwrap();
+    annots
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| doc.resolve_dict(a).unwrap())
+        .collect()
+}
+
+/// Checks that an appearance, transformed by its `/Matrix`, exactly fills
+/// a widget of `rect`'s size, and that its axes read upright (x to the
+/// right, y up) once the page is displayed rotated clockwise by `rotate`.
+fn assert_upright(bbox: &[f64], matrix: Option<&[f64]>, rect: Rect, rotate: i32) {
+    let m = matrix.unwrap_or(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let apply = |x: f64, y: f64| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+    let corners = [
+        apply(bbox[0], bbox[1]),
+        apply(bbox[2], bbox[1]),
+        apply(bbox[0], bbox[3]),
+        apply(bbox[2], bbox[3]),
+    ];
+    let extent = |pick: fn(&(f64, f64)) -> f64| {
+        let values = corners.iter().map(pick);
+        values.clone().fold(f64::MIN, f64::max) - values.fold(f64::MAX, f64::min)
+    };
+    assert_eq!((extent(|c| c.0), extent(|c| c.1)), (rect.width(), rect.height()));
+    let (sin, cos) = f64::from(rotate).to_radians().sin_cos();
+    let displayed = |x: f64, y: f64| (x * cos + y * sin, -x * sin + y * cos);
+    let near = |(x, y): (f64, f64), (ex, ey): (f64, f64)| (x - ex).abs() < 1e-9 && (y - ey).abs() < 1e-9;
+    assert!(
+        near(displayed(m[0], m[1]), (1.0, 0.0)),
+        "x axis, rotate {rotate}: {m:?}"
+    );
+    assert!(
+        near(displayed(m[2], m[3]), (0.0, 1.0)),
+        "y axis, rotate {rotate}: {m:?}"
+    );
+}
+
+/// A document whose pages have `/Rotate` (`None`: no entry), under a page
+/// tree node with `tree_rotate` (inherited by the pages without their own).
+fn rotated_document(tree_rotate: Option<i64>, pages: &[Option<i64>]) -> Vec<u8> {
+    let mut b = PdfBuilder::new();
+    let catalog = b.reserve();
+    let tree = b.reserve();
+    let content = b.add_stream("", b"");
+    let rotate = |r: Option<i64>| r.map(|r| format!("/Rotate {r}")).unwrap_or_default();
+    let kids: Vec<String> = pages
+        .iter()
+        .map(|&r| {
+            let page = b.add(&format!(
+                "<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 612 792] {} /Contents {content} 0 R >>",
+                rotate(r)
+            ));
+            format!("{page} 0 R")
+        })
+        .collect();
+    b.set(catalog, &format!("<< /Type /Catalog /Pages {tree} 0 R >>"));
+    b.set(
+        tree,
+        &format!(
+            "<< /Type /Pages /Kids [{}] /Count {} {} >>",
+            kids.join(" "),
+            kids.len(),
+            rotate(tree_rotate)
+        ),
+    );
+    b.root(catalog);
+    b.build()
+}
+
+#[test]
+fn visible_signatures_are_upright_on_rotated_pages() {
+    // 50 wide, 200 tall in page space: a horizontal box on a page shown
+    // rotated by 90 or 270 degrees.
+    let rect = Rect::new(100.0, 100.0, 150.0, 300.0);
+    let look = sign::Appearance::default().with_text("Signed");
+    for (tree, page, shown) in [
+        (None, None, 0),
+        (None, Some(90), 90),
+        (Some(180), None, 180),
+        (None, Some(270), 270),
+        (Some(-90), None, 270),
+        (Some(0), Some(450), 90),
+    ] {
+        let base = rotated_document(tree, &[page]);
+        let signed = sign_pdf(&base, &options().with_rect(rect).with_appearance(look.clone()));
+        let doc = Document::parse(&signed).unwrap();
+        assert_eq!(doc.page(0).unwrap().rotation(), shown);
+        let (bbox, matrix, content) = appearance_parts(&doc, &page_widgets(&doc, 0)[0]);
+        assert_upright(&bbox, matrix.as_deref(), rect, shown);
+        assert_eq!(matrix.is_some(), shown != 0, "{shown}");
+        // The layout is for the box as the reader sees it.
+        let seen = if shown % 180 == 0 {
+            [0.0, 0.0, 50.0, 200.0]
+        } else {
+            [0.0, 0.0, 200.0, 50.0]
+        };
+        assert_eq!(bbox, seen, "{shown}");
+        assert!(find_bytes(&content, b"(Signed) Tj").is_some());
+    }
+
+    // One signature on a rotated and an unrotated page: an appearance each.
+    let base = rotated_document(None, &[Some(90), None]);
+    let signed = sign_pdf(
+        &base,
+        &options()
+            .with_rect(rect)
+            .with_appearance(look.clone())
+            .with_additional_widget(1, rect),
+    );
+    let doc = Document::parse(&signed).unwrap();
+    for (page, shown) in [(0, 90), (1, 0)] {
+        let (bbox, matrix, _) = appearance_parts(&doc, &page_widgets(&doc, page)[0]);
+        assert_upright(&bbox, matrix.as_deref(), rect, shown);
+    }
+}
+
+#[test]
+fn existing_fields_are_upright_on_rotated_pages() {
+    let rect = Rect::new(100.0, 100.0, 150.0, 300.0);
+    let look = existing("Sig").with_appearance(sign::Appearance::default().with_text("Signed"));
+    let field_appearance = |pdf: &[u8]| {
+        let signed = sign_pdf(pdf, &look);
+        let doc = Document::parse(&signed).unwrap();
+        let field = doc.resolve_dict(&Object::Reference(pdfrs::ObjId::new(7, 0))).unwrap();
+        let (bbox, matrix, _) = appearance_parts(&doc, &field);
+        (bbox, matrix)
+    };
+
+    // The widget's own /MK /R (the form author's rotation) comes first.
+    let base = document_with_empty_signature_fields(&[("Sig", [100.0, 100.0, 150.0, 300.0], "/MK << /R 90 >>")], false);
+    let (bbox, matrix) = field_appearance(&base);
+    assert_upright(&bbox, matrix.as_deref(), rect, 90);
+
+    // Otherwise the rotation of its page, found through /P or, without
+    // /P, through the page's /Annots.
+    let base = document_with_empty_signature_fields(&[("Sig", [100.0, 100.0, 150.0, 300.0], "")], false);
+    let page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 270 /Contents 4 0 R /Annots [7 0 R] >>";
+    for p in ["/P 5 0 R", ""] {
+        let field = format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Sig) /Rect [100 100 150 300] /F 4 {p} /AP << /N 6 0 R >> >>"
+        );
+        let rotated = append_update(&base, &[(5, page.to_vec()), (7, field.into_bytes())], 1);
+        let (bbox, matrix) = field_appearance(&rotated);
+        assert_upright(&bbox, matrix.as_deref(), rect, 270);
+    }
+}
+
+#[test]
+fn appearance_layout() {
+    let base = single_page("");
+    // 200 x 50: margin 2.5, image (64 x 32) scaled to the full inner height
+    // of 45, so 90 wide.
+    let rect = Rect::new(100.0, 100.0, 300.0, 150.0);
+    let opts = options()
+        .with_rect(rect)
+        .with_signer_name("Alice")
+        .with_reason("Approved")
+        .with_location("Torino");
+    let content = |look: sign::Appearance| {
+        let signed = sign_pdf(&base, &opts.clone().with_appearance(look));
+        let doc = Document::parse(&signed).unwrap();
+        let (_, _, content) = appearance_parts(&doc, &page_widgets(&doc, 0)[0]);
+        String::from_utf8(content).unwrap()
+    };
+    let image = || sign::JpegImage::from_bytes(jpeg(64, 32)).unwrap();
+
+    // Nothing is invented from the signature metadata.
+    assert_eq!(content(sign::Appearance::default()), "");
+    let only_image = content(sign::Appearance::default().with_image(image()));
+    assert!(
+        !only_image.contains("Tj") && only_image.contains("/Im1 Do"),
+        "{only_image}"
+    );
+
+    // Text only: from the left margin.
+    let text = content(sign::Appearance::default().with_text("Signed by Alice"));
+    assert!(text.contains("(Signed by Alice) Tj") && !text.contains("Do"), "{text}");
+    assert!(text.contains(" TL 2.50 "), "{text}");
+
+    // Image on the left (default) or on the right of the text.
+    let left = content(sign::Appearance::default().with_image(image()).with_text("Signed"));
+    assert!(left.contains("q 90.00 0 0 45.00 2.50 2.50 cm /Im1 Do Q"), "{left}");
+    assert!(left.contains(" TL 95.00 "), "{left}");
+    let right = content(
+        sign::Appearance::default()
+            .with_image(image())
+            .with_text("Signed")
+            .with_image_position(sign::ImagePosition::Right),
+    );
+    assert!(right.contains("q 90.00 0 0 45.00 107.50 2.50 cm /Im1 Do Q"), "{right}");
+    assert!(right.contains(" TL 2.50 "), "{right}");
+
+    // Long text wraps at spaces; explicit line breaks are kept.
+    let long = content(sign::Appearance::default().with_text(
+        "Digitally signed by Alice Example on behalf of Example Company, for the approval of the attached contract",
+    ));
+    assert!(long.matches(" Tj").count() > 2, "{long}");
+    let lines = content(sign::Appearance::default().with_text("Alice\n\nTorino\n"));
+    assert!(lines.contains("(Alice) Tj\nT*\nT* (Torino) Tj\nET"), "{lines}");
+    // WinAnsi codes (the euro is 0x80); characters outside it become '?'.
+    let euro = content(sign::Appearance::default().with_text("1 000 \u{20ac} \u{3a9}"));
+    assert!(euro.contains("<31203030302080203F> Tj"), "{euro}");
+
+    // Text that cannot fit is refused, not cut or shrunk to nothing.
+    let doc = Document::parse(&base).unwrap();
+    for look in [
+        sign::Appearance::default().with_text("word ".repeat(500)),
+        sign::Appearance::default().with_text("Signed").with_font_size(60.0),
+    ] {
+        let err = sign::sign(&doc, &opts.clone().with_appearance(look), &fake_signature).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    }
+}
+
+// ------------------------------------------------------------- embedded TrueType font
+
+/// The font resource `/F1` of the first widget's appearance on page 0, and
+/// the appearance content.
+fn appearance_font<'a>(doc: &Document<'a>) -> (pdfrs::Dict<'a>, String) {
+    let widget = &page_widgets(doc, 0)[0];
+    let ap = doc.resolve_dict(widget.get("AP").unwrap()).unwrap();
+    let Object::Stream(form) = doc.deref(ap.get("N").unwrap()).unwrap() else {
+        panic!("/AP /N is a stream")
+    };
+    let resources = doc.resolve_dict(form.dict.get("Resources").unwrap()).unwrap();
+    let fonts = doc.resolve_dict(resources.get("Font").unwrap()).unwrap();
+    let font = doc.resolve_dict(fonts.get("F1").unwrap()).unwrap();
+    let content = String::from_utf8(doc.decode_stream(&form).unwrap().into_owned()).unwrap();
+    (font, content)
+}
+
+fn numbers<'a>(doc: &Document<'a>, value: &Object<'a>) -> Vec<f64> {
+    let array = doc.deref(value).unwrap();
+    array.as_array().unwrap().iter().filter_map(Object::as_f64).collect()
+}
+
+fn stream_data<'a>(doc: &Document<'a>, value: &Object<'a>) -> Vec<u8> {
+    let Object::Stream(stream) = doc.deref(value).unwrap() else {
+        panic!("a stream")
+    };
+    doc.decode_stream(&stream).unwrap().into_owned()
+}
+
+#[test]
+fn appearances_with_an_embedded_truetype_font() {
+    let base = single_page("");
+    let font = sign::TrueTypeFont::from_bytes(test_font(0)).unwrap();
+    assert_eq!(font.postscript_name(), "PdfrsTest");
+    assert!(font.has_glyph('\u{3A9}') && !font.has_glyph('C'));
+    let rect = Rect::new(100.0, 100.0, 300.0, 150.0);
+    let look = sign::Appearance::default()
+        .with_font(font.clone())
+        .with_text("A\u{C4}\n\u{3A9}");
+    let signed = sign_pdf(&base, &options().with_rect(rect).with_appearance(look.clone()));
+    let doc = Document::parse(&signed).unwrap();
+    let (type0, content) = appearance_font(&doc);
+
+    // Type0 / Identity-H over a CIDFontType2 with CID = glyph id.
+    assert_eq!(type0.get_name("Subtype"), Some(&b"Type0"[..]));
+    assert_eq!(type0.get_name("Encoding"), Some(&b"Identity-H"[..]));
+    let base_font = type0.get_name("BaseFont").unwrap().to_vec();
+    assert_eq!(base_font.len(), 16, "TAGTAG+PdfrsTest");
+    assert!(base_font[..6].iter().all(u8::is_ascii_uppercase) && base_font.ends_with(b"+PdfrsTest"));
+    let descendants = doc.deref(type0.get("DescendantFonts").unwrap()).unwrap();
+    let cid_font = doc.resolve_dict(&descendants.as_array().unwrap()[0]).unwrap();
+    assert_eq!(cid_font.get_name("Subtype"), Some(&b"CIDFontType2"[..]));
+    assert_eq!(cid_font.get_name("CIDToGIDMap"), Some(&b"Identity"[..]));
+    assert_eq!(cid_font.get_name("BaseFont"), Some(&base_font[..]));
+
+    // The subset keeps .notdef, A, the dieresis (a component of the
+    // composite Ä), Ä and Ω: glyphs 0 2 4 5 6, renumbered 0..4. The text
+    // uses the new ids, never 0 (.notdef, forbidden by PDF/A).
+    assert!(
+        content.contains("<00010003> Tj") && content.contains("<0004> Tj"),
+        "{content}"
+    );
+    let widths = doc.deref(cid_font.get("W").unwrap()).unwrap();
+    let widths = widths.as_array().unwrap();
+    assert_eq!(widths[0], Object::Integer(0));
+    assert_eq!(numbers(&doc, &widths[1]), [500.0, 667.0, 333.0, 667.0, 778.0]);
+
+    let descriptor = doc.resolve_dict(cid_font.get("FontDescriptor").unwrap()).unwrap();
+    assert_eq!(descriptor.get_name("FontName"), Some(&base_font[..]));
+    assert_eq!(descriptor.get_i64("Flags"), Some(4));
+    assert_eq!(
+        numbers(&doc, descriptor.get("FontBBox").unwrap()),
+        [0.0, -212.0, 732.0, 905.0]
+    );
+    assert_eq!(
+        ["Ascent", "Descent", "CapHeight"].map(|k| descriptor.get_i64(k)),
+        [Some(905), Some(-212), Some(688)]
+    );
+    assert_eq!(stream_data(&doc, descriptor.get("CIDSet").unwrap()), [0b1111_1000]);
+    let Object::Stream(file) = doc.deref(descriptor.get("FontFile2").unwrap()).unwrap() else {
+        panic!("FontFile2 is a stream")
+    };
+    let program = doc.decode_stream(&file).unwrap();
+    assert_eq!(file.dict.get_i64("Length1"), Some(program.len() as i64));
+    assert!(program.starts_with(&[0, 1, 0, 0]));
+    assert!(program.len() < test_font(0).len());
+
+    let cmap = String::from_utf8(stream_data(&doc, type0.get("ToUnicode").unwrap())).unwrap();
+    for entry in ["<0001> <0041>", "<0003> <00C4>", "<0004> <03A9>"] {
+        assert!(cmap.contains(entry), "{entry} in {cmap}");
+    }
+
+    // A character the font lacks is an error (PDF/A forbids .notdef).
+    let err = sign::sign(
+        &Document::parse(&base).unwrap(),
+        &options().with_rect(rect).with_appearance(look.clone().with_text("AC")),
+        &fake_signature,
+    )
+    .unwrap_err();
+    assert_eq!(err, Error::MissingGlyph('C'));
+
+    // Several widgets: the font is written once.
+    let several = sign_pdf(
+        &base,
+        &options()
+            .with_rect(rect)
+            .with_appearance(look.clone())
+            .with_additional_widget(0, Rect::new(100.0, 200.0, 200.0, 230.0)),
+    );
+    let revision = &several[base.len()..];
+    assert_eq!((count(revision, b"/Type0"), count(revision, b"/FontFile2")), (1, 1));
+}
+
+#[test]
+fn fonts_that_forbid_subsetting_are_embedded_whole() {
+    let base = single_page("");
+    let whole = test_font(0x0100);
+    let look = sign::Appearance::default()
+        .with_font(sign::TrueTypeFont::from_bytes(&whole[..]).unwrap())
+        .with_text("A \u{C4}");
+    let signed = sign_pdf(
+        &base,
+        &options()
+            .with_rect(Rect::new(100.0, 100.0, 300.0, 150.0))
+            .with_appearance(look),
+    );
+    let doc = Document::parse(&signed).unwrap();
+    let (type0, content) = appearance_font(&doc);
+    // No subset tag, original glyph ids, widths of the glyphs used.
+    assert_eq!(type0.get_name("BaseFont"), Some(&b"PdfrsTest"[..]));
+    assert!(content.contains("<000200010005> Tj"), "{content}");
+    let descendants = doc.deref(type0.get("DescendantFonts").unwrap()).unwrap();
+    let cid_font = doc.resolve_dict(&descendants.as_array().unwrap()[0]).unwrap();
+    let widths = doc.deref(cid_font.get("W").unwrap()).unwrap();
+    let widths = widths.as_array().unwrap();
+    assert_eq!(
+        widths.iter().step_by(2).filter_map(Object::as_f64).collect::<Vec<_>>(),
+        [1.0, 2.0, 5.0]
+    );
+    assert_eq!(numbers(&doc, &widths[1]), [278.0]);
+    let descriptor = doc.resolve_dict(cid_font.get("FontDescriptor").unwrap()).unwrap();
+    assert!(!descriptor.contains_key("CIDSet"));
+    assert_eq!(stream_data(&doc, descriptor.get("FontFile2").unwrap()), whole);
+}
+
+#[test]
+fn truetype_fonts_from_files() {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pdfrs-test-font.ttf");
+    std::fs::write(&path, test_font(0)).unwrap();
+    let font = sign::TrueTypeFont::from_file(&path).unwrap();
+    assert_eq!(font, sign::TrueTypeFont::from_bytes(test_font(0)).unwrap());
+    let missing = sign::TrueTypeFont::from_file(path.with_extension("missing")).unwrap_err();
+    assert!(matches!(missing, Error::Io(_)), "{missing:?}");
+    assert!(matches!(
+        sign::TrueTypeFont::from_bytes(test_font(0x0002)).unwrap_err(),
+        Error::NotPermitted(_)
     ));
 }

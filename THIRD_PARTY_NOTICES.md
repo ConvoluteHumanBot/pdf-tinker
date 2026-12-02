@@ -37,13 +37,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Adobe Core 14 font metrics (subset)
 
-`src/font/standard.rs` contains the advance widths of the printable ASCII glyphs of Helvetica and Times-Roman, taken from Adobe's Core 14 AFM font metric files.
+`src/font/standard.rs` contains the advance widths of the printable ASCII glyphs of Helvetica and Times-Roman, and `src/sign/appearance.rs` the Helvetica advance widths of the WinAnsiEncoding glyphs plus its ascender and descender, taken from Adobe's Core 14 AFM font metric files.
 
 > Copyright (c) 1985, 1987, 1989, 1990, 1991, 1992, 1993, 1997 Adobe Systems Incorporated. All Rights Reserved.
 
 Adobe distributes the Core 14 AFM files under terms that allow use, copying and distribution for any purpose, with or without modification, provided that copyright notices are retained and modifications are noted.
 
-**Modifications:** only the advance widths for U+0020–U+007E of the two regular faces were extracted. All other metrics, kerning data and the remaining faces are not included.
+**Modifications:** only the advance widths for U+0020–U+007E of the two regular faces (`font/standard.rs`), and the advance widths of the WinAnsiEncoding codes 0x20–0xFF plus the ascender and descender of Helvetica (`sign/appearance.rs`, indexed by WinAnsi code; the Euro, absent from the 1997 file, is given the width of the digits) were extracted. All other metrics, kerning data and the remaining faces are not included.
 
 ## ISO 32000 encoding tables
 

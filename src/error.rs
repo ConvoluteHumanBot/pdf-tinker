@@ -72,6 +72,11 @@ pub enum Error {
     /// A cryptographic operation failed (key or certificate parsing,
     /// signing, timestamping...).
     Crypto(String),
+    /// Reading a file failed (the message names the file and the reason).
+    Io(String),
+    /// The font chosen for a signature appearance has no glyph for this
+    /// character.
+    MissingGlyph(char),
 }
 
 impl fmt::Display for Error {
@@ -99,6 +104,8 @@ impl fmt::Display for Error {
             Error::NotPermitted(what) => write!(f, "not permitted: {what}"),
             Error::SeedValue(what) => write!(f, "seed value constraint not met: {what}"),
             Error::Crypto(what) => write!(f, "cryptographic error: {what}"),
+            Error::Io(what) => write!(f, "I/O error: {what}"),
+            Error::MissingGlyph(c) => write!(f, "the font has no glyph for {c:?} (U+{:04X})", u32::from(*c)),
         }
     }
 }

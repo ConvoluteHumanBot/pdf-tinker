@@ -243,15 +243,7 @@ pub(crate) fn prepare_with<'a>(
         Target::Existing(ref field) => {
             // A document timestamp never gets an appearance.
             let appearance = options.appearance.as_ref().filter(|_| !is_timestamp);
-            let lock = fill_field(
-                doc,
-                &mut update,
-                field,
-                appearance,
-                default_lines(options, time),
-                sig_id,
-                plan.lock,
-            )?;
+            let lock = fill_field(doc, &mut update, field, appearance, sig_id, plan.lock)?;
             (
                 set_sig_flags(doc, &mut update, &mut catalog),
                 lock.filter(|_| !is_timestamp),
@@ -263,9 +255,9 @@ pub(crate) fn prepare_with<'a>(
             let field_id = if is_timestamp {
                 timestamp_field(doc, &mut update, options, name, sig_id, (page, page_id))?
             } else if options.additional_widgets.is_empty() {
-                single_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), time, lock_id)
+                single_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), lock_id)?
             } else {
-                multi_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), time, lock_id)?
+                multi_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), lock_id)?
             };
             let lock = lock_id.and_then(|_| read::lock_params(doc, &new_lock()));
             (add_to_acroform(doc, &mut update, &mut catalog, field_id), lock)
@@ -383,7 +375,6 @@ fn fill_field<'a>(
     update: &mut IncrementalUpdate<'_, 'a>,
     field: &read::Field<'a>,
     appearance: Option<&appearance::Appearance>,
-    lines: Vec<String>,
     sig_id: ObjId,
     lock: bool,
 ) -> Result<Option<read::FieldLock>> {
@@ -400,13 +391,12 @@ fn fill_field<'a>(
     if let Some(look) = appearance {
         let mut looks = Looks {
             look,
-            lines,
-            image: None,
+            shared: appearance::Shared::default(),
             by_size: HashMap::new(),
         };
         match dict.get("Kids").cloned() {
             None => {
-                looks.apply(doc, update, &mut dict);
+                looks.apply(doc, update, &mut dict, Some(field_id))?;
             }
             Some(kids) => {
                 let (array_id, mut items) = match kids {
@@ -422,13 +412,13 @@ fn fill_field<'a>(
                     match kid {
                         Object::Reference(id) => {
                             if let Ok(mut widget) = doc.resolve_dict(&Object::Reference(*id)) {
-                                if !widget.contains_key("T") && looks.apply(doc, update, &mut widget) {
+                                if !widget.contains_key("T") && looks.apply(doc, update, &mut widget, Some(*id))? {
                                     update.set(*id, Object::Dictionary(widget));
                                 }
                             }
                         }
                         Object::Dictionary(widget) if !widget.contains_key("T") => {
-                            direct_changed |= looks.apply(doc, update, widget);
+                            direct_changed |= looks.apply(doc, update, widget, None)?;
                         }
                         _ => {}
                     }
@@ -495,27 +485,35 @@ fn lock_field<'a>(
     read::lock_params(doc, &lock)
 }
 
-/// Appearances for the widgets of an existing field: one stream per size,
-/// the image stored once.
+/// Appearances for the widgets of an existing field: one stream per size
+/// and rotation, the image and the font stored once.
 struct Looks<'l> {
     look: &'l appearance::Appearance,
-    lines: Vec<String>,
-    image: Option<ObjId>,
-    by_size: HashMap<(u64, u64), ObjId>,
+    shared: appearance::Shared,
+    by_size: HashMap<(u64, u64, i32), ObjId>,
 }
 
 impl Looks<'_> {
-    /// Sets the widget's `/AP` to the appearance sized to its `/Rect`.
-    /// Returns `false` (and leaves it alone) for zero-size widgets.
-    fn apply<'a>(&mut self, doc: &Document<'a>, update: &mut IncrementalUpdate<'_, 'a>, widget: &mut Dict<'a>) -> bool {
+    /// Sets the widget's `/AP` to the appearance sized to its `/Rect` and
+    /// turned upright ([`widget_rotation`]). `widget_id` is the widget's
+    /// object, if indirect. Returns `false` (and leaves it alone) for
+    /// zero-size widgets.
+    fn apply<'a>(
+        &mut self,
+        doc: &Document<'a>,
+        update: &mut IncrementalUpdate<'_, 'a>,
+        widget: &mut Dict<'a>,
+        widget_id: Option<ObjId>,
+    ) -> Result<bool> {
         let Some(rect) = widget_rect(doc, widget) else {
-            return false;
+            return Ok(false);
         };
-        let size = (rect.width().to_bits(), rect.height().to_bits());
+        let rotation = widget_rotation(doc, widget, widget_id);
+        let size = (rect.width().to_bits(), rect.height().to_bits(), rotation);
         let id = match self.by_size.get(&size) {
             Some(&id) => id,
             None => {
-                let stream = appearance::build(update, rect, self.look, self.lines.clone(), &mut self.image);
+                let stream = appearance::build(update, rect, rotation, self.look, &mut self.shared)?;
                 let id = update.add(stream);
                 self.by_size.insert(size, id);
                 id
@@ -524,8 +522,36 @@ impl Looks<'_> {
         let mut ap = Dict::new();
         ap.insert(key("N"), Object::Reference(id));
         widget.insert(key("AP"), Object::Dictionary(ap));
-        true
+        Ok(true)
     }
+}
+
+/// The rotation an existing widget's appearance needs to look upright: the
+/// widget's own `/MK /R` (ISO 32000-1 Table 189, counterclockwise relative
+/// to the page) when it is a multiple of 90, otherwise the `/Rotate` of its
+/// page (found through `/P`, or by the page's `/Annots` listing
+/// `widget_id`; 0 if neither finds it).
+fn widget_rotation<'a>(doc: &Document<'a>, widget: &Dict<'a>, widget_id: Option<ObjId>) -> i32 {
+    let mk_rotation = widget
+        .get("MK")
+        .and_then(|mk| doc.resolve_dict(mk).ok())
+        .and_then(|mk| doc.deref(mk.get("R")?).ok()?.as_i64())
+        .filter(|r| r % 90 == 0);
+    if let Some(r) = mk_rotation {
+        return appearance::normalize_rotation(r);
+    }
+    let page_ref = widget.get("P").and_then(Object::as_reference);
+    let lists_widget = |page: &Page<'a>| {
+        let Some(id) = widget_id else { return false };
+        match page.dict().get("Annots").map(|a| doc.deref(a)) {
+            Some(Ok(Object::Array(items))) => items.contains(&Object::Reference(id)),
+            _ => false,
+        }
+    };
+    doc.pages()
+        .flatten()
+        .find(|page| (page_ref.is_some() && page.id() == page_ref) || lists_widget(page))
+        .map_or(0, |page| page.rotation())
 }
 
 /// A widget's `/Rect`, if it has a non-zero area.
@@ -598,7 +624,6 @@ fn timestamp_field<'a>(
 
 /// A new field with one widget: a merged field and widget dictionary, with
 /// the lock dictionary `lock` if any.
-#[allow(clippy::too_many_arguments)]
 fn single_widget_field<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
@@ -606,13 +631,12 @@ fn single_widget_field<'a>(
     field_name: &str,
     sig_id: ObjId,
     (page, page_id): (&Page<'a>, ObjId),
-    time: std::time::SystemTime,
     lock: Option<ObjId>,
-) -> ObjId {
+) -> Result<ObjId> {
     let rect = options.rect.unwrap_or_default();
-    let mut image = None;
+    let mut shared = appearance::Shared::default();
     let appearance_stream = match (&options.appearance, options.rect) {
-        (Some(look), Some(r)) => appearance::build(update, r, look, default_lines(options, time), &mut image),
+        (Some(look), Some(r)) => appearance::build(update, r, page.rotation(), look, &mut shared)?,
         _ => empty_appearance(rect),
     };
     let appearance = update.add(appearance_stream);
@@ -625,7 +649,7 @@ fn single_widget_field<'a>(
         lock,
     )));
     add_to_page(doc, update, page, page_id, &[field_id]);
-    field_id
+    Ok(field_id)
 }
 
 fn key(k: &str) -> Name<'static> {
@@ -639,35 +663,6 @@ fn rect_array(r: Rect) -> Object<'static> {
         Object::Real(r.x1),
         Object::Real(r.y1),
     ])
-}
-
-/// Lines of the automatic visible appearance.
-fn default_lines(options: &SignOptions, time: std::time::SystemTime) -> Vec<String> {
-    let mut lines = Vec::new();
-    match &options.signer_name {
-        Some(n) => lines.push(format!("Digitally signed by {n}")),
-        None => lines.push("Digitally signed".to_owned()),
-    }
-    // "D:YYYYMMDDHHmmSSZ" -> "YYYY-MM-DD HH:mm:SS UTC".
-    let d = pdf_date(time);
-    if d.len() >= 16 {
-        lines.push(format!(
-            "Date: {}-{}-{} {}:{}:{} UTC",
-            &d[2..6],
-            &d[6..8],
-            &d[8..10],
-            &d[10..12],
-            &d[12..14],
-            &d[14..16]
-        ));
-    }
-    if let Some(r) = &options.reason {
-        lines.push(format!("Reason: {r}"));
-    }
-    if let Some(l) = &options.location {
-        lines.push(format!("Location: {l}"));
-    }
-    lines
 }
 
 /// An empty appearance stream (required by PDF/A and some viewers, even for
@@ -730,8 +725,7 @@ fn widget_dict(page: ObjId, rect: Rect, appearance: Option<ObjId>) -> Dict<'stat
 /// 12.5.6.19 and 12.7.3.1: a field may have several widget annotations).
 /// The first widget is [`SignOptions::page`] / [`SignOptions::rect`], then
 /// [`SignOptions::additional_widgets`]. Appearances of the same size, and
-/// the image, are written once and shared. Returns the field id.
-#[allow(clippy::too_many_arguments)]
+/// the image and the font, are written once and shared. Returns the field id.
 fn multi_widget_field<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
@@ -739,14 +733,12 @@ fn multi_widget_field<'a>(
     field_name: &str,
     sig_id: ObjId,
     first_page: (&Page<'a>, ObjId),
-    time: std::time::SystemTime,
     lock: Option<ObjId>,
 ) -> Result<ObjId> {
     let field_id = update.allocate();
-    let lines = default_lines(options, time);
-    let mut image = None;
-    // Appearance stream per (visible, width, height).
-    let mut appearances: HashMap<(bool, u64, u64), ObjId> = HashMap::new();
+    let mut shared = appearance::Shared::default();
+    // Appearance stream per (visible, width, height, rotation).
+    let mut appearances: HashMap<(bool, u64, u64, i32), ObjId> = HashMap::new();
     // Pages in first-use order, each with its widgets.
     let mut pages: Vec<(usize, Page<'a>, ObjId, Vec<ObjId>)> =
         vec![(options.page, first_page.0.clone(), first_page.1, Vec::new())];
@@ -767,12 +759,13 @@ fn multi_widget_field<'a>(
         };
         let r = rect.unwrap_or_default();
         let look = options.appearance.as_ref().filter(|_| rect.is_some());
-        let size_key = (look.is_some(), r.width().to_bits(), r.height().to_bits());
+        let rotation = if look.is_some() { pages[slot].1.rotation() } else { 0 };
+        let size_key = (look.is_some(), r.width().to_bits(), r.height().to_bits(), rotation);
         let appearance = match appearances.get(&size_key) {
             Some(&id) => id,
             None => {
                 let stream = match look {
-                    Some(look) => appearance::build(update, r, look, lines.clone(), &mut image),
+                    Some(look) => appearance::build(update, r, rotation, look, &mut shared)?,
                     None => empty_appearance(r),
                 };
                 let id = update.add(stream);

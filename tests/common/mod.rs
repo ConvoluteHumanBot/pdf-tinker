@@ -6,6 +6,10 @@
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
+mod test_font;
+#[allow(unused_imports)]
+pub use test_font::{TEST_FONT_ADVANCES, test_font};
+
 pub fn zlib(data: &[u8]) -> Vec<u8> {
     compress_to_vec_zlib(data, 6)
 }

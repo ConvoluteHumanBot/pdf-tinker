@@ -166,6 +166,24 @@ fn writing_and_signing_api() {
     let _: bool = existing.create_field;
     let w = pdfrs::sign::Widget::new(0, Rect::new(0.0, 0.0, 1.0, 1.0));
     let _: (usize, Rect) = (w.page, w.rect);
+    use pdfrs::sign::{Appearance, ImagePosition, JpegImage};
+    let look = Appearance::default()
+        .with_text("t")
+        .with_font_size(10.0)
+        .with_image_position(ImagePosition::Right);
+    let _: (&String, Option<f64>, &Option<JpegImage>) = (&look.text, look.font_size, &look.image);
+    let _: [ImagePosition; 2] = [look.image_position, ImagePosition::Left];
+    let _: fn(Vec<u8>) -> pdfrs::Result<JpegImage> = JpegImage::from_bytes;
+    use pdfrs::sign::TrueTypeFont;
+    let _: fn(Vec<u8>) -> pdfrs::Result<TrueTypeFont> = TrueTypeFont::from_bytes;
+    let _ = |bytes: &[u8]| -> pdfrs::Result<TrueTypeFont> { TrueTypeFont::from_bytes(bytes) };
+    let _ = |path: &str| -> pdfrs::Result<TrueTypeFont> { TrueTypeFont::from_file(path) };
+    let _ = |path: &std::path::Path| -> pdfrs::Result<TrueTypeFont> { TrueTypeFont::from_file(path) };
+    let _: fn(&TrueTypeFont) -> &str = TrueTypeFont::postscript_name;
+    let _: fn(&TrueTypeFont, char) -> bool = TrueTypeFont::has_glyph;
+    let _: fn(Appearance, TrueTypeFont) -> Appearance = Appearance::with_font;
+    let _: &Option<TrueTypeFont> = &look.font;
+    let _ = [pdfrs::Error::Io(String::new()), pdfrs::Error::MissingGlyph('x')];
     let prepared: PreparedSignature<'_> = pdfrs::sign::prepare(&doc, &options).unwrap();
     let data: SignedData<'_> = prepared.signed_data();
     let (_parts, _len, _empty, _vec): (&[&[u8]], usize, bool, Vec<u8>) =
