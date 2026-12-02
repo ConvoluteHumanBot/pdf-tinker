@@ -7,9 +7,11 @@
 //!
 //! The flow is split so that any cryptographic backend can be plugged in:
 //!
-//! 1. [`prepare`] appends the signature field, its widget and a `/Sig`
-//!    dictionary whose `/Contents` is a zero-filled placeholder, and fixes
-//!    the `/ByteRange` (everything except the placeholder).
+//! 1. [`prepare`] appends the signature field and its widget (or fills an
+//!    existing empty signature field, see [`SignOptions::create_field`])
+//!    and a `/Sig` dictionary whose `/Contents` is a zero-filled
+//!    placeholder, and fixes the `/ByteRange` (everything except the
+//!    placeholder).
 //! 2. The bytes to sign ([`PreparedSignature::signed_data`]) are handed to a
 //!    [`Signer`], which returns the signature (e.g. a DER-encoded CMS
 //!    `SignedData`).
@@ -148,6 +150,12 @@ impl SubFilter {
 
 /// Changes allowed after a certification signature (DocMDP, ISO 32000-1
 /// 12.8.2.2). A certification signature must be the first signature.
+///
+/// Signing honours them (see [`Document::docmdp_permissions`]): with
+/// [`DocMdpPermissions::NoChanges`] no further signature can be added,
+/// only document timestamps and validation data (ISO 32000-2 Table 257:
+/// updates that only add a DSS or document timestamps are not changes).
+/// The other levels allow signing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DocMdpPermissions {
@@ -167,22 +175,53 @@ impl DocMdpPermissions {
             DocMdpPermissions::FillFormsSignAndAnnotate => 3,
         }
     }
+
+    /// From a `/P` value: absent means 2 (the default); values other than
+    /// 1, 2 and 3 are invalid and read as the most restrictive, 1.
+    pub(crate) fn from_p(p: Option<i64>) -> Self {
+        match p {
+            None | Some(2) => DocMdpPermissions::FillFormsAndSign,
+            Some(3) => DocMdpPermissions::FillFormsSignAndAnnotate,
+            Some(_) => DocMdpPermissions::NoChanges,
+        }
+    }
 }
 
 /// Options for [`prepare`] and [`sign`].
 ///
 /// `#[non_exhaustive]`: build it with [`SignOptions::default`] and the
 /// `with_*` methods.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SignOptions {
-    /// Name of the new signature field. Default: the first free
-    /// `SignatureN` (`Signature1`, `Signature2`, ...).
+    /// Whether to create the signature field. Default: `true`.
+    ///
+    /// - `true`: a new field is created; it is an error if a field named
+    ///   [`SignOptions::field_name`] already exists.
+    /// - `false`: the signature goes into the existing, still unsigned
+    ///   signature field named [`SignOptions::field_name`] (required, fully
+    ///   qualified: `parent.child`); it is an error if there is none. The
+    ///   field keeps its widgets: [`SignOptions::page`] is ignored and
+    ///   [`SignOptions::rect`] / [`SignOptions::additional_widgets`] must
+    ///   not be set. With an [`SignOptions::appearance`], every widget gets
+    ///   it, sized to its own rectangle; without, the widgets are left
+    ///   untouched. A field `/Lock` is honoured: the signature carries the
+    ///   matching FieldMDP reference (ISO 32000-1 12.8.2.4), and a field
+    ///   locked by an earlier signature cannot be signed
+    ///   ([`Error::NotPermitted`](crate::Error::NotPermitted)).
+    ///
+    /// Either way the signature is appended as an incremental update.
+    pub create_field: bool,
+    /// Name of the signature field: the new field's name (default: the
+    /// first free `SignatureN`: `Signature1`, `Signature2`, ...), or the
+    /// existing field to sign when [`SignOptions::create_field`] is `false`.
     pub field_name: Option<String>,
-    /// Zero-based index of the page carrying the signature widget. Default: 0.
+    /// Zero-based index of the page carrying the signature widget of a new
+    /// field. Default: 0.
     pub page: usize,
-    /// Widget rectangle in default user space. `None` (default) creates an
-    /// invisible signature.
+    /// Widget rectangle of a new field, in default user space. `None`
+    /// (default) creates an invisible signature. Document timestamps are
+    /// always invisible (a zero-size widget without appearance).
     pub rect: Option<Rect>,
     /// `/SubFilter` of the signature. Default: `adbe.pkcs7.detached`.
     pub sub_filter: SubFilter,
@@ -208,7 +247,8 @@ pub struct SignOptions {
     /// Default: `None` (empty appearance).
     pub appearance: Option<Appearance>,
     /// Makes this a certification signature with the given permissions.
-    /// Default: `None` (approval signature).
+    /// Only possible on a document with no signature yet. Default: `None`
+    /// (approval signature).
     pub certification: Option<DocMdpPermissions>,
     /// More places where the same signature is shown, besides
     /// [`SignOptions::page`] / [`SignOptions::rect`]. The document is signed
@@ -216,6 +256,27 @@ pub struct SignOptions {
     /// own appearance. Much cheaper than signing once per appearance.
     /// Default: none.
     pub additional_widgets: Vec<Widget>,
+}
+
+impl Default for SignOptions {
+    fn default() -> Self {
+        SignOptions {
+            create_field: true,
+            field_name: None,
+            page: 0,
+            rect: None,
+            sub_filter: SubFilter::default(),
+            reserved_size: None,
+            signer_name: None,
+            reason: None,
+            location: None,
+            contact_info: None,
+            signing_time: None,
+            appearance: None,
+            certification: None,
+            additional_widgets: Vec::new(),
+        }
+    }
 }
 
 /// A place where a signature is shown: a widget annotation on a page.
@@ -236,6 +297,12 @@ impl Widget {
 }
 
 impl SignOptions {
+    /// Sets [`SignOptions::create_field`].
+    pub fn with_create_field(mut self, create: bool) -> Self {
+        self.create_field = create;
+        self
+    }
+
     /// Sets [`SignOptions::field_name`].
     pub fn with_field_name(mut self, name: impl Into<String>) -> Self {
         self.field_name = Some(name.into());
@@ -374,5 +441,19 @@ impl Document<'_> {
     /// dictionaries.
     pub fn signatures(&self) -> Result<Vec<SignatureInfo>> {
         read::signatures(self)
+    }
+
+    /// The changes the document's signatures still permit (DocMDP), or
+    /// `None` if nothing restricts them. When several entries apply, the
+    /// most restrictive wins:
+    ///
+    /// - the certification signature (`/Perms /DocMDP` in the catalog, or a
+    ///   signature with a DocMDP signature reference; ISO 32000-1 12.8.2.2);
+    /// - the `/P` entry of the `/Lock` dictionary of a signed signature
+    ///   field (PDF 2.0, ISO 32000-2 12.7.5.5).
+    ///
+    /// Signing checks this: see [`DocMdpPermissions`].
+    pub fn docmdp_permissions(&self) -> Result<Option<DocMdpPermissions>> {
+        read::docmdp_permissions(self)
     }
 }

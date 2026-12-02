@@ -162,6 +162,8 @@ fn writing_and_signing_api() {
         .with_signing_time(std::time::UNIX_EPOCH)
         .with_additional_widget(0, Rect::new(0.0, 0.0, 2.0, 2.0));
     let _: &Vec<pdfrs::sign::Widget> = &options.additional_widgets;
+    let existing = SignOptions::default().with_create_field(false);
+    let _: bool = existing.create_field;
     let w = pdfrs::sign::Widget::new(0, Rect::new(0.0, 0.0, 1.0, 1.0));
     let _: (usize, Rect) = (w.page, w.rect);
     let prepared: PreparedSignature<'_> = pdfrs::sign::prepare(&doc, &options).unwrap();
@@ -196,7 +198,10 @@ fn writing_and_signing_api() {
         s.coverage,
     );
     assert!(s.signed_ranges(&signed).is_some());
+    let _: Option<pdfrs::sign::DocMdpPermissions> = s.certification;
+    let _: Option<pdfrs::sign::DocMdpPermissions> = doc.docmdp_permissions().unwrap();
     let _ = Error::InvalidInput("x");
+    let _ = Error::NotPermitted("x");
 }
 
 #[test]

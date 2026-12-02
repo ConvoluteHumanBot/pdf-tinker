@@ -65,6 +65,10 @@ impl ValidationData {
 /// needed) as an incremental update. Items already present are not
 /// duplicated. With `per_signature_vri`, a `/VRI` entry referencing all the
 /// new items is added for each signature.
+///
+/// Allowed on every document, certified ones that permit no changes
+/// included: ISO 32000-2 Table 257 does not count an update that only adds
+/// a DSS as a change.
 pub fn add_validation_data(doc: &Document<'_>, data: &ValidationData, per_signature_vri: bool) -> Result<Vec<u8>> {
     let mut update = IncrementalUpdate::new(doc)?;
     let root_id = doc

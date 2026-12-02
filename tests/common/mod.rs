@@ -369,6 +369,37 @@ pub fn text_document(pages: &[&str]) -> PdfBuilder {
     b
 }
 
+/// One-page document with empty (unsigned) signature fields, as an author
+/// prepares them for signers. Each field is `(name, rect, extra entries)`:
+/// a merged field and widget with a placeholder appearance, listed in the
+/// page's `/Annots` and the AcroForm. `compressed` selects the layout.
+pub fn document_with_empty_signature_fields(fields: &[(&str, [f64; 4], &str)], compressed: bool) -> Vec<u8> {
+    let mut b = text_document(&["BT /F1 12 Tf 72 720 Td (Contract text) Tj ET"]);
+    let page = 5; // catalog, tree, font, content, page
+    let placeholder = b.add_stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", b"");
+    let mut refs = Vec::new();
+    for (name, [x0, y0, x1, y1], extra) in fields {
+        let field = b.add(&format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T ({name}) /Rect [{x0} {y0} {x1} {y1}] /F 4 \
+             /P {page} 0 R /AP << /N {placeholder} 0 R >> {extra} >>"
+        ));
+        refs.push(format!("{field} 0 R"));
+    }
+    let refs = refs.join(" ");
+    b.set(
+        page,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> \
+             /Contents 4 0 R /Annots [{refs}] >>"
+        ),
+    );
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{refs}] >> >>"),
+    );
+    if compressed { b.build_compressed() } else { b.build() }
+}
+
 /// Single-page document with Helvetica as `/F1`.
 pub fn single_page(content: &str) -> Vec<u8> {
     text_document(&[content]).build()

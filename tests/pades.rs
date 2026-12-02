@@ -705,6 +705,112 @@ fn certification_signature() {
     assert!(matches!(err, Error::InvalidInput(_)));
 }
 
+/// An author's form: three empty signature fields; signing "Author" locks
+/// "Reviewer" (FieldMDP).
+fn prepared_form() -> Vec<u8> {
+    document_with_empty_signature_fields(
+        &[
+            (
+                "Author",
+                [50.0, 50.0, 250.0, 110.0],
+                "/Lock << /Type /SigFieldLock /Action /Include /Fields [(Reviewer)] >>",
+            ),
+            ("Reviewer", [50.0, 150.0, 250.0, 210.0], ""),
+            ("Approver", [300.0, 50.0, 550.0, 110.0], ""),
+        ],
+        false,
+    )
+}
+
+/// Certifies the prepared form in "Author", then approves in "Approver".
+fn sign_prepared_form(author: &CmsSigner, approver: &CmsSigner) -> (Vec<u8>, Vec<u8>) {
+    let look = Appearance::default();
+    let certify = options()
+        .with_create_field(false)
+        .with_field_name("Author")
+        .with_appearance(look.clone())
+        .with_certification(DocMdpPermissions::FillFormsAndSign);
+    let certified = pades::sign(&Document::parse(&prepared_form()).unwrap(), &certify, author).unwrap();
+    let approve = options()
+        .with_create_field(false)
+        .with_field_name("Approver")
+        .with_appearance(look);
+    let approved = pades::sign(&Document::parse(&certified).unwrap(), &approve, approver).unwrap();
+    (certified, approved)
+}
+
+#[test]
+fn existing_fields_are_certified_and_approved() {
+    let pki = Pki::new();
+    let (key, chain) = pki.p256_signer(2, 10, "CN=Author");
+    let author = CmsSigner::new(key, chain).unwrap();
+    let (key, chain) = pki.p256_signer(4, 14, "CN=Approver");
+    let approver = CmsSigner::new(key, chain).unwrap();
+    let (certified, approved) = sign_prepared_form(&author, &approver);
+
+    let doc = Document::parse(&approved).unwrap();
+    let results = doc.verify_signatures().unwrap();
+    let names: Vec<&str> = results.iter().map(|(s, _)| s.field_name.as_str()).collect();
+    assert_eq!(names, ["Author", "Approver"]);
+    assert!(results.iter().all(|(_, r)| r.is_intact()));
+    assert_eq!(results[0].0.certification, Some(DocMdpPermissions::FillFormsAndSign));
+    assert_eq!(results[0].0.coverage, Coverage::Revision { end: certified.len() });
+    assert_eq!(doc.signatures().unwrap().len(), 3, "no field added");
+
+    // "Reviewer" is locked by the author's signature.
+    let reviewer = options().with_create_field(false).with_field_name("Reviewer");
+    let err = pades::sign(&doc, &reviewer, &approver).unwrap_err();
+    assert!(matches!(err, Error::NotPermitted(_)), "{err:?}");
+    // sign_many fills existing fields too, and stops at the locked one.
+    let fresh = prepared_form();
+    let fresh = Document::parse(&fresh).unwrap();
+    let author_field = options().with_create_field(false).with_field_name("Author");
+    let ok = pades::sign_many(&fresh, &[(author_field.clone(), &author)]).unwrap();
+    assert_eq!(Document::parse(&ok).unwrap().verify_signatures().unwrap().len(), 1);
+    let err = pades::sign_many(&fresh, &[(author_field, &author), (reviewer, &approver)]).unwrap_err();
+    assert!(matches!(err, Error::NotPermitted(_)), "{err:?}");
+}
+
+#[test]
+fn certification_without_changes_allows_only_timestamps_and_validation_data() {
+    let pki = Pki::new();
+    let (key, chain) = pki.p256_signer(2, 10, "CN=Author");
+    let signer = CmsSigner::new(key, chain).unwrap();
+    let base = contract();
+    let doc = Document::parse(&base).unwrap();
+    let certify = options().with_certification(DocMdpPermissions::NoChanges);
+
+    // sign_many stops at the first signature the certification forbids.
+    let err = pades::sign_many(&doc, &[(certify.clone(), &signer), (options(), &signer)]).unwrap_err();
+    assert!(matches!(err, Error::NotPermitted(_)), "{err:?}");
+
+    let certified = pades::sign(&doc, &certify, &signer).unwrap();
+    let doc = Document::parse(&certified).unwrap();
+    assert_eq!(doc.docmdp_permissions().unwrap(), Some(DocMdpPermissions::NoChanges));
+    for result in [
+        pades::sign(&doc, &options(), &signer),
+        pades::sign_appended(&doc, &options(), &signer),
+    ] {
+        assert!(matches!(result, Err(Error::NotPermitted(_))), "{result:?}");
+    }
+
+    // B-LT and B-LTA remain possible.
+    let data = ValidationData::from_signatures(&doc).unwrap();
+    let lt = pades::add_validation_data(&doc, &data, true).unwrap();
+    let lta = pades::timestamp_document(
+        &Document::parse(&lt).unwrap(),
+        &pki.tsa(fixed_time()),
+        DigestAlgorithm::Sha256,
+        &SignOptions::default(),
+    )
+    .unwrap();
+    let doc = Document::parse(&lta).unwrap();
+    let results = doc.verify_signatures().unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|(_, report)| report.is_intact()));
+    assert_eq!(results[0].0.certification, Some(DocMdpPermissions::NoChanges));
+}
+
 // ------------------------------------------------------------- external validation
 
 /// With `PDFRS_PADES_OUT=<dir>`, writes signed samples and the test root
@@ -756,6 +862,39 @@ fn write_samples_for_external_validation() {
     )
     .unwrap();
     std::fs::write(dir.join("certified.pdf"), &certified).unwrap();
+    // P = 2, then an approval signature with two appearances: permitted.
+    let approval = options()
+        .with_field_name("Approval")
+        .with_rect(Rect::new(300.0, 50.0, 550.0, 110.0))
+        .with_appearance(Appearance::default())
+        .with_additional_widget(0, Rect::new(300.0, 150.0, 550.0, 210.0));
+    let approved = pades::sign(&Document::parse(&certified).unwrap(), &approval, &signer(false)).unwrap();
+    std::fs::write(dir.join("certified_approved.pdf"), &approved).unwrap();
+    // An author's form with empty fields: certified in one (with a field
+    // lock), approved in another.
+    let (_, form) = sign_prepared_form(&signer(false), &signer(true));
+    std::fs::write(dir.join("existing_fields.pdf"), &form).unwrap();
+    let invisible = options().with_field_name("Approval");
+    let approved = pades::sign(&Document::parse(&certified).unwrap(), &invisible, &signer(false)).unwrap();
+    std::fs::write(dir.join("certified_approved_invisible.pdf"), &approved).unwrap();
+    // P = 1, then B-LT and B-LTA updates: permitted.
+    let locked = pades::sign(
+        &doc,
+        &options().with_certification(DocMdpPermissions::NoChanges),
+        &signer(true),
+    )
+    .unwrap();
+    let locked_doc = Document::parse(&locked).unwrap();
+    let data = ValidationData::from_signatures(&locked_doc).unwrap();
+    let locked_lt = pades::add_validation_data(&locked_doc, &data, true).unwrap();
+    let locked_lta = pades::timestamp_document(
+        &Document::parse(&locked_lt).unwrap(),
+        &pki.tsa(clock),
+        DigestAlgorithm::Sha256,
+        &SignOptions::default(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("certified_p1_lta.pdf"), &locked_lta).unwrap();
     let visible = options()
         .with_rect(Rect::new(300.0, 50.0, 550.0, 110.0))
         .with_appearance(Appearance::default().with_image(JpegImage::from_bytes(tiny_jpeg()).unwrap()));

@@ -8,7 +8,7 @@ mod common;
 use std::time::{Duration, UNIX_EPOCH};
 
 use common::*;
-use pdfrs::sign::{self, Coverage, SignOptions, SignedData, SubFilter};
+use pdfrs::sign::{self, Coverage, DocMdpPermissions, SignOptions, SignedData, SubFilter};
 use pdfrs::{Document, Error, Object, Rect};
 
 /// FNV-1a over the signed bytes, repeated to 32 bytes: deterministic and
@@ -447,6 +447,389 @@ fn tampering_after_signing_is_visible_in_coverage() {
         doc.signatures().unwrap()[0].coverage,
         Coverage::Revision { end: signed.len() }
     );
+}
+
+#[test]
+fn docmdp_no_changes_refuses_new_signatures() {
+    let base = single_page("");
+    let certified = sign_pdf(&base, &options().with_certification(DocMdpPermissions::NoChanges));
+    let doc = Document::parse(&certified).unwrap();
+    assert_eq!(doc.docmdp_permissions().unwrap(), Some(DocMdpPermissions::NoChanges));
+    assert_eq!(
+        doc.signatures().unwrap()[0].certification,
+        Some(DocMdpPermissions::NoChanges)
+    );
+    // Any new signature would invalidate the certification (ISO 32000-1 12.8.2.2.2).
+    let visible = options()
+        .with_rect(Rect::new(10.0, 10.0, 100.0, 40.0))
+        .with_additional_widget(0, Rect::new(10.0, 50.0, 100.0, 80.0));
+    for opts in [options(), visible] {
+        let err = sign::sign(&doc, &opts, &fake_signature).unwrap_err();
+        assert!(matches!(err, Error::NotPermitted(_)), "{err:?}");
+        assert!(matches!(sign::prepare(&doc, &opts), Err(Error::NotPermitted(_))));
+    }
+    // A second certification is refused as such.
+    let again = options().with_certification(DocMdpPermissions::NoChanges);
+    assert!(matches!(sign::prepare(&doc, &again), Err(Error::InvalidInput(_))));
+
+    // Document timestamps are not changes (ISO 32000-2 Table 257). They add
+    // only the field: zero-size, without appearance (even if a rect is set).
+    let timestamp = options()
+        .with_sub_filter(SubFilter::EtsiRfc3161)
+        .with_rect(Rect::new(10.0, 10.0, 100.0, 40.0));
+    let stamped = sign::sign(&doc, &timestamp, &fake_signature).unwrap();
+    assert!(stamped.starts_with(&certified));
+    let revision = &stamped[certified.len()..];
+    assert_eq!(count(revision, b"/AP"), 0);
+    assert_eq!(count(revision, b"stream"), 0, "no appearance stream");
+    let doc = Document::parse(&stamped).unwrap();
+    let sigs = doc.signatures().unwrap();
+    assert_eq!(sigs.len(), 2);
+    assert_eq!(sigs[1].certification, None);
+    assert_eq!(doc.docmdp_permissions().unwrap(), Some(DocMdpPermissions::NoChanges));
+    assert!(matches!(sign::prepare(&doc, &options()), Err(Error::NotPermitted(_))));
+}
+
+#[test]
+fn docmdp_levels_two_and_three_permit_signing() {
+    let base = single_page("");
+    assert_eq!(Document::parse(&base).unwrap().docmdp_permissions().unwrap(), None);
+    let approved = sign_pdf(&base, &options());
+    let doc = Document::parse(&approved).unwrap();
+    assert_eq!(
+        doc.docmdp_permissions().unwrap(),
+        None,
+        "approval signatures restrict nothing"
+    );
+    assert_eq!(doc.signatures().unwrap()[0].certification, None);
+
+    for p in [
+        DocMdpPermissions::FillFormsAndSign,
+        DocMdpPermissions::FillFormsSignAndAnnotate,
+    ] {
+        let certified = sign_pdf(&base, &options().with_certification(p));
+        let approved = sign_pdf(&certified, &options().with_rect(Rect::new(10.0, 10.0, 100.0, 40.0)));
+        let doc = Document::parse(&approved).unwrap();
+        assert_eq!(doc.docmdp_permissions().unwrap(), Some(p));
+        let sigs = doc.signatures().unwrap();
+        assert_eq!(sigs.len(), 2);
+        assert_eq!((sigs[0].certification, sigs[1].certification), (Some(p), None));
+    }
+}
+
+/// A document with one signed signature field: `sig` is the signature
+/// dictionary, `field_extra` and `catalog_extra` extra entries of the field
+/// and of the catalog (`{sig}` stands for the signature's object number).
+fn signed_by_hand(sig: &str, field_extra: &str, catalog_extra: &str) -> Vec<u8> {
+    let mut b = text_document(&[""]);
+    let sig_id = b.add(sig);
+    let field = b.add(&format!("<< /FT /Sig /T (S) /V {sig_id} 0 R {field_extra} >>"));
+    let catalog_extra = catalog_extra.replace("{sig}", &sig_id.to_string());
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{field} 0 R] >> {catalog_extra} >>"),
+    );
+    b.build()
+}
+
+#[test]
+fn docmdp_permissions_from_every_source() {
+    use DocMdpPermissions::*;
+    let plain = "<< /Type /Sig /Contents <00> >>";
+    let docmdp = |p: &str| {
+        format!(
+            "<< /Type /Sig /Contents <00> /Reference [<< /Type /SigRef /TransformMethod /DocMDP \
+             /TransformParams << /Type /TransformParams {p} /V /1.2 >> >>] >>"
+        )
+    };
+    let perms = "/Perms << /DocMDP {sig} 0 R >>";
+    let cases = [
+        // /Perms without a DocMDP reference: P defaults to 2.
+        (signed_by_hand(plain, "", perms), Some(FillFormsAndSign)),
+        (signed_by_hand(&docmdp(""), "", perms), Some(FillFormsAndSign)),
+        (
+            signed_by_hand(&docmdp("/P 3"), "", perms),
+            Some(FillFormsSignAndAnnotate),
+        ),
+        // A DocMDP reference counts even without /Perms.
+        (signed_by_hand(&docmdp("/P 1"), "", ""), Some(NoChanges)),
+        // Invalid values read as the most restrictive.
+        (signed_by_hand(&docmdp("/P 7"), "", perms), Some(NoChanges)),
+        // PDF 2.0: the lock dictionary of a signed field.
+        (
+            signed_by_hand(plain, "/Lock << /Type /SigFieldLock /Action /All /P 1 >>", ""),
+            Some(NoChanges),
+        ),
+        // The most restrictive entry wins.
+        (
+            signed_by_hand(&docmdp("/P 3"), "/Lock << /Action /All /P 2 >>", perms),
+            Some(FillFormsAndSign),
+        ),
+        // A lock without /P, on an approval signature: no restriction.
+        (signed_by_hand(plain, "/Lock << /Action /All >>", ""), None),
+    ];
+    for (i, (pdf, expected)) in cases.iter().enumerate() {
+        let doc = Document::parse(pdf).unwrap();
+        assert_eq!(doc.docmdp_permissions().unwrap(), *expected, "case {i}");
+        let prepared = sign::prepare(&doc, &options());
+        if *expected == Some(NoChanges) {
+            assert!(matches!(prepared, Err(Error::NotPermitted(_))), "case {i}");
+        } else {
+            assert!(prepared.is_ok(), "case {i}: {:?}", prepared.err());
+        }
+    }
+    // The certification named only by /Perms is reported as such.
+    let doc = Document::parse(&cases[0].0).unwrap();
+    assert_eq!(doc.signatures().unwrap()[0].certification, Some(FillFormsAndSign));
+
+    // The lock of an unsigned field restricts nothing yet.
+    let mut b = text_document(&[""]);
+    let field = b.add("<< /FT /Sig /T (Empty) /Lock << /Action /All /P 1 >> >>");
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{field} 0 R] >> >>"),
+    );
+    let pdf = b.build();
+    let doc = Document::parse(&pdf).unwrap();
+    assert_eq!(doc.docmdp_permissions().unwrap(), None);
+    assert!(sign::prepare(&doc, &options()).is_ok());
+}
+
+fn existing(name: &str) -> SignOptions {
+    options().with_create_field(false).with_field_name(name)
+}
+
+#[test]
+fn signs_an_existing_empty_field() {
+    let fields = [
+        ("Author", [50.0, 50.0, 250.0, 110.0], ""),
+        ("Approver", [300.0, 50.0, 550.0, 110.0], ""),
+    ];
+    for compressed in [false, true] {
+        let base = document_with_empty_signature_fields(&fields, compressed);
+        let doc = Document::parse(&base).unwrap();
+        assert!(SignOptions::default().create_field, "creating is the default");
+        let signed = sign::sign(&doc, &existing("Approver"), &fake_signature).unwrap();
+        assert!(signed.starts_with(&base), "appended, original untouched");
+
+        let doc = Document::parse(&signed).unwrap();
+        let sigs = doc.signatures().unwrap();
+        assert_eq!(sigs.len(), 2, "no field was added");
+        assert_eq!((sigs[0].field_name.as_str(), sigs[0].signed), ("Author", false));
+        assert_eq!((sigs[1].field_name.as_str(), sigs[1].signed), ("Approver", true));
+        assert_eq!(sigs[1].coverage, Coverage::WholeDocument);
+        assert_eq!(
+            sigs[1].contents[..32],
+            fake_signature(&signed_data(&signed, &sigs[1])).unwrap()[..]
+        );
+        assert_eq!(doc.extract_text().unwrap(), "Contract text");
+
+        // Only the field (now with /V), the AcroForm flags (direct, so the
+        // catalog) and the signature dictionary: the page and its widgets'
+        // appearances are untouched without an appearance option.
+        let page = doc.page(0).unwrap();
+        let annots = doc.deref(page.dict().get("Annots").unwrap()).unwrap();
+        assert_eq!(annots.as_array().unwrap().len(), 2);
+        let revision = &signed[base.len()..];
+        if !compressed {
+            assert_eq!(count(revision, b" 0 obj"), 3, "field, catalog, signature");
+            assert_eq!(count(revision, b"stream"), 0, "no appearance stream");
+        }
+        let form = doc
+            .resolve_dict(doc.catalog().unwrap().get("AcroForm").unwrap())
+            .unwrap();
+        assert_eq!(form.get_i64("SigFlags"), Some(3));
+
+        // The other field can be signed in turn.
+        let both = sign_pdf(&signed, &existing("Author"));
+        let sigs = Document::parse(&both).unwrap().signatures().unwrap();
+        assert!(sigs.iter().all(|s| s.signed));
+        assert_eq!(sigs[1].coverage, Coverage::Revision { end: signed.len() });
+    }
+}
+
+/// The signed bytes of an existing signature, as [`SignedData`].
+fn signed_data<'d>(data: &'d [u8], sig: &sign::SignatureInfo) -> SignedData<'d> {
+    let [a, b] = sig.signed_ranges(data).unwrap();
+    SignedData::from_ranges(a, b)
+}
+
+#[test]
+fn existing_field_gets_the_appearance_on_every_widget() {
+    // A field with two widgets in /Kids, plus a merged field and widget.
+    let mut b = text_document(&[""]); // page: object 5
+    let field = b.reserve();
+    let w1 = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 110 40] /P 5 0 R /Parent {field} 0 R >>"
+    ));
+    let w2 = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /Rect [10 100 110 130] /P 5 0 R /Parent {field} 0 R >>"
+    ));
+    b.set(field, &format!("<< /FT /Sig /T (Twice) /Kids [{w1} 0 R {w2} 0 R] >>"));
+    let zero = b.add("<< /Type /Annot /Subtype /Widget /FT /Sig /T (Hidden) /Rect [0 0 0 0] /P 5 0 R >>");
+    b.set(
+        5,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+             /Annots [{w1} 0 R {w2} 0 R {zero} 0 R] >>"
+        ),
+    );
+    let form = b.add(&format!("<< /Fields [{field} 0 R {zero} 0 R] /SigFlags 3 >>"));
+    b.set(1, &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm {form} 0 R >>"));
+    let base = b.build();
+    let doc = Document::parse(&base).unwrap();
+
+    let look = existing("Twice").with_appearance(sign::Appearance::default().with_text(vec!["Signed".into()]));
+    let signed = sign_pdf(&base, &look);
+    let doc2 = Document::parse(&signed).unwrap();
+    let mut appearances = Vec::new();
+    for w in [w1, w2] {
+        let widget = doc2.resolve_dict(&Object::Reference(pdfrs::ObjId::new(w, 0))).unwrap();
+        let ap = widget
+            .get("AP")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get("N")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        appearances.push(ap);
+    }
+    assert_eq!(appearances[0], appearances[1], "same size: one shared stream");
+    let stream = doc2.resolve(appearances[0]).unwrap();
+    let data = doc2.decode_stream(stream.as_stream().unwrap()).unwrap();
+    assert!(find_bytes(&data, b"(Signed)").is_some());
+    let revision = &signed[base.len()..];
+    assert_eq!(
+        count(revision, b"/SigFlags"),
+        0,
+        "flags already set: AcroForm untouched"
+    );
+    assert_eq!(count(revision, b"/Type /Catalog"), 0);
+
+    // A zero-size widget keeps no appearance; a timestamp never gets one.
+    for opts in [
+        existing("Hidden").with_appearance(sign::Appearance::default()),
+        existing("Twice")
+            .with_sub_filter(SubFilter::EtsiRfc3161)
+            .with_appearance(sign::Appearance::default()),
+    ] {
+        let out = sign::sign(&doc, &opts, &fake_signature).unwrap();
+        assert_eq!(count(&out[base.len()..], b"stream"), 0);
+    }
+}
+
+#[test]
+fn existing_field_errors() {
+    let mut b = text_document(&[""]);
+    let text = b.add("<< /FT /Tx /T (Name) >>");
+    let signed = b.add("<< /FT /Sig /T (Done) /V << /Type /Sig /Contents <00> >> >>");
+    let child = b.add("<< /T (Manager) >>");
+    let parent = b.add(&format!("<< /T (Approvals) /FT /Sig /Kids [{child} 0 R] >>"));
+    b.set(
+        1,
+        &format!(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{text} 0 R {signed} 0 R {parent} 0 R \
+             << /FT /Sig /T (Direct) >>] >> >>"
+        ),
+    );
+    let pdf = b.build();
+    let doc = Document::parse(&pdf).unwrap();
+    let invalid = |opts: SignOptions| matches!(sign::prepare(&doc, &opts), Err(Error::InvalidInput(_)));
+    assert!(invalid(options().with_create_field(false)), "a name is required");
+    assert!(invalid(existing("Missing")));
+    assert!(invalid(existing("Name")), "not a signature field");
+    assert!(invalid(existing("Done")), "already signed");
+    assert!(invalid(existing("Direct")), "not an indirect object");
+    assert!(invalid(existing("Approvals")), "not a terminal field");
+    assert!(invalid(
+        existing("Approvals.Manager").with_rect(Rect::new(0.0, 0.0, 9.0, 9.0))
+    ));
+    assert!(invalid(
+        existing("Approvals.Manager").with_additional_widget(0, Rect::new(0.0, 0.0, 9.0, 9.0))
+    ));
+    // Creating a field whose name exists is refused, as before.
+    assert!(invalid(options().with_field_name("Done")));
+    // The fully qualified name of an inherited-type field works.
+    let prepared = sign::prepare(&doc, &existing("Approvals.Manager")).unwrap();
+    assert_eq!(prepared.field_name(), "Approvals.Manager");
+}
+
+#[test]
+fn field_locks_are_honoured() {
+    let lock = |action: &str| format!("/Lock << /Type /SigFieldLock /Action /{action} /Fields [(Second)] >>");
+    let fields = |action: &str| {
+        document_with_empty_signature_fields(
+            &[
+                ("First", [10.0, 10.0, 100.0, 40.0], &lock(action)),
+                ("Second", [10.0, 50.0, 100.0, 80.0], ""),
+                ("Third", [10.0, 90.0, 100.0, 120.0], ""),
+            ],
+            false,
+        )
+    };
+
+    // Signing a field with a lock writes the FieldMDP signature reference.
+    let base = fields("Include");
+    let first = sign_pdf(&base, &existing("First"));
+    let doc = Document::parse(&first).unwrap();
+    let field = doc.resolve_dict(&Object::Reference(pdfrs::ObjId::new(7, 0))).unwrap();
+    let sig = doc.resolve_dict(field.get("V").unwrap()).unwrap();
+    let reference = doc.deref(sig.get("Reference").unwrap()).unwrap();
+    let sigref = reference.as_array().unwrap()[0].as_dict().unwrap().clone();
+    assert_eq!(sigref.get_name("TransformMethod"), Some(&b"FieldMDP"[..]));
+    assert_eq!(
+        sigref.get("Data").and_then(Object::as_reference),
+        Some(pdfrs::ObjId::new(1, 0))
+    );
+    let params = sigref.get("TransformParams").unwrap().as_dict().unwrap();
+    assert_eq!(params.get_name("Action"), Some(&b"Include"[..]));
+    let listed = params.get("Fields").unwrap().as_array().unwrap();
+    assert_eq!(listed[0].as_string(), Some(&b"Second"[..]));
+    assert_eq!(doc.docmdp_permissions().unwrap(), None, "a FieldMDP lock is not DocMDP");
+
+    // The locked field can no longer be signed; the others can, and new
+    // fields can still be created.
+    let err = sign::sign(&doc, &existing("Second"), &fake_signature).unwrap_err();
+    assert!(matches!(err, Error::NotPermitted(_)), "{err:?}");
+    assert!(sign::prepare(&doc, &existing("Third")).is_ok());
+    assert!(sign::prepare(&doc, &options()).is_ok());
+
+    // /Exclude locks every field but the listed ones; /All locks them all.
+    for (action, second, third) in [("Exclude", true, false), ("All", false, false)] {
+        let signed = sign_pdf(&fields(action), &existing("First"));
+        let doc = Document::parse(&signed).unwrap();
+        assert_eq!(sign::prepare(&doc, &existing("Second")).is_ok(), second, "{action}");
+        assert_eq!(sign::prepare(&doc, &existing("Third")).is_ok(), third, "{action}");
+    }
+
+    // An unsigned field's lock locks nothing yet.
+    let doc = Document::parse(&base).unwrap();
+    assert!(sign::prepare(&doc, &existing("Second")).is_ok());
+}
+
+#[test]
+fn docmdp_applies_to_existing_fields() {
+    let base = document_with_empty_signature_fields(
+        &[
+            ("Author", [10.0, 10.0, 100.0, 40.0], ""),
+            ("Reviewer", [10.0, 50.0, 100.0, 80.0], ""),
+        ],
+        false,
+    );
+    for (p, allowed) in [
+        (DocMdpPermissions::NoChanges, false),
+        (DocMdpPermissions::FillFormsAndSign, true),
+    ] {
+        let certified = sign_pdf(&base, &existing("Author").with_certification(p));
+        let doc = Document::parse(&certified).unwrap();
+        assert_eq!(doc.signatures().unwrap()[0].certification, Some(p));
+        assert_eq!(sign::prepare(&doc, &existing("Reviewer")).is_ok(), allowed);
+        // A document timestamp may fill a field even under P = 1.
+        let ts = existing("Reviewer").with_sub_filter(SubFilter::EtsiRfc3161);
+        assert!(sign::prepare(&doc, &ts).is_ok());
+    }
 }
 
 #[test]

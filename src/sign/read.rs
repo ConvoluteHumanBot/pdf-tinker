@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use super::DocMdpPermissions;
 use crate::document::Document;
 use crate::error::Result;
 use crate::object::{Dict, ObjId, Object};
@@ -57,6 +58,9 @@ pub struct SignatureInfo {
     pub signing_time: Option<String>,
     /// What the byte range covers.
     pub coverage: Coverage,
+    /// For the certification signature, the changes it permits (DocMDP);
+    /// `None` for approval signatures and document timestamps.
+    pub certification: Option<DocMdpPermissions>,
 }
 
 impl SignatureInfo {
@@ -87,32 +91,209 @@ fn valid_range(br: &[i64], data: &[u8]) -> Option<[usize; 4]> {
 }
 
 pub(crate) fn signatures(doc: &Document<'_>) -> Result<Vec<SignatureInfo>> {
+    let certification = certification_signature(doc)?;
     let mut out = Vec::new();
     for field in signature_fields(doc)? {
-        out.push(describe(doc, &field.name, &field.dict));
+        let mut info = describe(doc, &field.name, &field.dict);
+        if info.signed && info.certification.is_none() {
+            // Named only by /Perms /DocMDP (no DocMDP signature reference).
+            if let (Some((id, p)), Some(v)) = (certification, field.dict.get("V").and_then(Object::as_reference)) {
+                if id == v {
+                    info.certification = Some(p);
+                }
+            }
+        }
+        out.push(info);
     }
     Ok(out)
 }
 
-/// A terminal signature field.
+/// The signature dictionary named by the catalog's `/Perms /DocMDP` and its
+/// permissions (`/P` of its DocMDP reference, default 2).
+fn certification_signature(doc: &Document<'_>) -> Result<Option<(ObjId, DocMdpPermissions)>> {
+    let catalog = doc.catalog()?;
+    let Some(perms) = catalog.get("Perms").and_then(|p| doc.resolve_dict(p).ok()) else {
+        return Ok(None);
+    };
+    let Some(id) = perms.get("DocMDP").and_then(Object::as_reference) else {
+        return Ok(None);
+    };
+    let Ok(sig) = doc.resolve_dict(&Object::Reference(id)) else {
+        return Ok(None);
+    };
+    let p = docmdp_reference(doc, &sig).unwrap_or(DocMdpPermissions::FillFormsAndSign);
+    Ok(Some((id, p)))
+}
+
+/// The signature reference of a signature dictionary with this transform
+/// method (`/Reference`, ISO 32000-1 Table 253), and its transform
+/// parameters (empty if missing).
+fn signature_reference<'a>(doc: &Document<'a>, sig: &Dict<'a>, method: &[u8]) -> Option<Dict<'a>> {
+    let Ok(Object::Array(refs)) = doc.deref(sig.get("Reference")?) else {
+        return None;
+    };
+    let reference = refs
+        .iter()
+        .filter_map(|r| doc.resolve_dict(r).ok())
+        .find(|r| r.get_name("TransformMethod") == Some(method))?;
+    Some(
+        reference
+            .get("TransformParams")
+            .and_then(|t| doc.resolve_dict(t).ok())
+            .unwrap_or_default(),
+    )
+}
+
+/// The permissions of the DocMDP signature reference of a signature
+/// dictionary, if it has one.
+fn docmdp_reference<'a>(doc: &Document<'a>, sig: &Dict<'a>) -> Option<DocMdpPermissions> {
+    let params = signature_reference(doc, sig, b"DocMDP")?;
+    Some(DocMdpPermissions::from_p(integer(doc, &params, "P")))
+}
+
+/// `true` if signing the field `name` would change a field locked by an
+/// existing signature (FieldMDP, ISO 32000-1 12.8.2.4). The lock is the
+/// FieldMDP reference of the signature, or else the `/Lock` dictionary of
+/// its field (ISO 32000-1 Table 233).
+pub(crate) fn is_locked(doc: &Document<'_>, name: &str) -> Result<bool> {
+    for field in signature_fields(doc)? {
+        let Some(sig) = field.dict.get("V").and_then(|v| doc.resolve_dict(v).ok()) else {
+            continue;
+        };
+        let lock = signature_reference(doc, &sig, b"FieldMDP")
+            .or_else(|| field.dict.get("Lock").and_then(|l| doc.resolve_dict(l).ok()));
+        if lock.is_some_and(|lock| locks(doc, &lock, name)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a lock (`/Action` + `/Fields`) covers the field `name`. A listed
+/// name also covers the fields below it (`parent` covers `parent.child`).
+fn locks<'a>(doc: &Document<'a>, lock: &Dict<'a>, name: &str) -> bool {
+    let listed = || {
+        let Some(Ok(Object::Array(fields))) = lock.get("Fields").map(|f| doc.deref(f)) else {
+            return false;
+        };
+        fields.iter().filter_map(|f| doc.deref(f).ok()).any(|f| {
+            f.as_string()
+                .map(text)
+                .is_some_and(|f| name == f || name.strip_prefix(f.as_str()).is_some_and(|rest| rest.starts_with('.')))
+        })
+    };
+    match lock.get_name("Action") {
+        Some(b"All") => true,
+        Some(b"Include") => listed(),
+        Some(b"Exclude") => !listed(),
+        _ => false,
+    }
+}
+
+/// The `/Lock` dictionary of a signature field, made self-contained: its
+/// `/Action` and `/Fields` (indirect values resolved), to be copied into the
+/// FieldMDP transform parameters of the signature that fills the field.
+pub(crate) fn field_lock<'a>(doc: &Document<'a>, field: &Dict<'a>) -> Option<FieldLock> {
+    let lock = field.get("Lock").and_then(|l| doc.resolve_dict(l).ok())?;
+    let action = lock
+        .get_name("Action")
+        .filter(|a| matches!(*a, b"All" | b"Include" | b"Exclude"))?
+        .to_vec();
+    let fields = match lock.get("Fields").map(|f| doc.deref(f)) {
+        Some(Ok(Object::Array(items))) => Some(
+            items
+                .iter()
+                .filter_map(|f| doc.deref(f).ok())
+                .filter(|f| f.as_string().is_some())
+                .map(Object::into_owned)
+                .collect(),
+        ),
+        _ => None,
+    };
+    Some(FieldLock { action, fields })
+}
+
+/// See [`field_lock`].
+#[derive(Debug, Clone)]
+pub(crate) struct FieldLock {
+    /// `All`, `Include` or `Exclude`.
+    pub(crate) action: Vec<u8>,
+    /// The field names (text strings), if any.
+    pub(crate) fields: Option<Vec<Object<'static>>>,
+}
+
+fn integer<'a>(doc: &Document<'a>, dict: &Dict<'a>, key: &str) -> Option<i64> {
+    dict.get(key).and_then(|v| doc.deref(v).ok()).and_then(|v| v.as_i64())
+}
+
+/// See [`Document::docmdp_permissions`](crate::Document::docmdp_permissions).
+pub(crate) fn docmdp_permissions(doc: &Document<'_>) -> Result<Option<DocMdpPermissions>> {
+    let mut found: Vec<DocMdpPermissions> = certification_signature(doc)?.map(|(_, p)| p).into_iter().collect();
+    for field in signature_fields(doc)? {
+        let Some(sig) = field.dict.get("V").and_then(|v| doc.resolve_dict(v).ok()) else {
+            continue;
+        };
+        found.extend(docmdp_reference(doc, &sig));
+        // PDF 2.0: a signed field whose lock dictionary sets /P.
+        let lock = field.dict.get("Lock").and_then(|l| doc.resolve_dict(l).ok());
+        if let Some(p) = lock.and_then(|l| integer(doc, &l, "P")) {
+            found.push(DocMdpPermissions::from_p(Some(p)));
+        }
+    }
+    Ok(found.into_iter().min_by_key(|p| p.level()))
+}
+
+/// A terminal field.
 pub(crate) struct Field<'a> {
+    /// Fully qualified name.
     pub(crate) name: String,
+    /// The field dictionary's object, if it is indirect.
+    pub(crate) id: Option<ObjId>,
+    /// Field type, inherited from ancestors if needed.
+    pub(crate) field_type: Option<Vec<u8>>,
     pub(crate) dict: Dict<'a>,
+}
+
+impl<'a> Field<'a> {
+    /// `true` if the field holds a value (for a signature field: it is signed).
+    pub(crate) fn has_value(&self, doc: &Document<'a>) -> bool {
+        self.dict
+            .get("V")
+            .is_some_and(|v| !matches!(doc.deref(v), Ok(Object::Null) | Err(_)))
+    }
 }
 
 /// All fully qualified field names (any type), used to keep new names unique.
 pub(crate) fn field_names(doc: &Document<'_>) -> Result<Vec<String>> {
     let mut names = Vec::new();
-    walk_fields(doc, &mut |name, _, _| names.push(name.to_owned()))?;
+    walk_fields(doc, &mut |name, _, _, _| names.push(name.to_owned()))?;
     Ok(names)
+}
+
+/// The first terminal field with this fully qualified name.
+pub(crate) fn find_field<'a>(doc: &Document<'a>, name: &str) -> Result<Option<Field<'a>>> {
+    let mut found = None;
+    walk_fields(doc, &mut |n, field_type, dict, id| {
+        if found.is_none() && n == name {
+            found = Some(Field {
+                name: n.to_owned(),
+                id,
+                field_type: field_type.map(<[u8]>::to_vec),
+                dict: dict.clone(),
+            });
+        }
+    })?;
+    Ok(found)
 }
 
 fn signature_fields<'a>(doc: &Document<'a>) -> Result<Vec<Field<'a>>> {
     let mut fields = Vec::new();
-    walk_fields(doc, &mut |name, field_type, dict| {
+    walk_fields(doc, &mut |name, field_type, dict, id| {
         if field_type == Some(&b"Sig"[..]) {
             fields.push(Field {
                 name: name.to_owned(),
+                id,
+                field_type: field_type.map(<[u8]>::to_vec),
                 dict: dict.clone(),
             });
         }
@@ -120,8 +301,9 @@ fn signature_fields<'a>(doc: &Document<'a>) -> Result<Vec<Field<'a>>> {
     Ok(fields)
 }
 
-/// Callback receiving a terminal field: full name, field type, dictionary.
-type FieldVisitor<'v, 'a> = dyn FnMut(&str, Option<&[u8]>, &Dict<'a>) + 'v;
+/// Callback receiving a terminal field: full name, field type, dictionary
+/// and its object id (if indirect).
+type FieldVisitor<'v, 'a> = dyn FnMut(&str, Option<&[u8]>, &Dict<'a>, Option<ObjId>) + 'v;
 
 /// Visits every terminal field of the AcroForm with its full name and
 /// (inherited) field type.
@@ -168,7 +350,7 @@ fn walk_fields<'a>(doc: &Document<'a>, visit: &mut FieldVisitor<'_, 'a>) -> Resu
             .filter(|k| doc.resolve_dict(k).is_ok_and(|d| d.contains_key("T")))
             .collect();
         if child_fields.is_empty() {
-            visit(&name, field_type.as_deref(), &dict);
+            visit(&name, field_type.as_deref(), &dict, obj.as_reference());
         } else {
             for kid in child_fields.into_iter().rev() {
                 stack.push((kid, name.clone(), field_type.clone(), depth + 1));
@@ -196,11 +378,13 @@ fn describe<'a>(doc: &Document<'a>, name: &str, field: &Dict<'a>) -> SignatureIn
         contact_info: None,
         signing_time: None,
         coverage: Coverage::Invalid,
+        certification: None,
     };
     let Some(sig) = field.get("V").and_then(|v| doc.resolve_dict(v).ok()) else {
         return info;
     };
     info.signed = true;
+    info.certification = docmdp_reference(doc, &sig);
     let string = |key: &str| {
         sig.get(key)
             .and_then(|v| doc.deref(v).ok())

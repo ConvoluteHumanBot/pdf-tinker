@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use super::date::pdf_date;
 use super::read;
-use super::{SignOptions, SignedData, SubFilter, appearance};
+use super::{DocMdpPermissions, SignOptions, SignedData, SubFilter, appearance};
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::geom::Rect;
@@ -122,9 +122,15 @@ impl<'a> PreparedSignature<'a> {
 
 /// Prepares a new signature on `doc` as an incremental update.
 ///
-/// Reads only the trailer, the catalog, the AcroForm and the target page.
-/// Fails for repaired documents (no valid revision chain to append to) and
+/// Reads only the trailer, the catalog, the AcroForm and the target page
+/// (or the existing field and its widgets, see
+/// [`SignOptions::create_field`]). Fails for repaired documents (no valid revision chain to append to) and
 /// for documents whose catalog or target page is not an indirect object.
+///
+/// The document's permissions are honoured
+/// ([`Document::docmdp_permissions`]): a certified document that permits
+/// no changes accepts only document timestamps ([`Error::NotPermitted`]),
+/// and a certification must be the document's first signature.
 ///
 /// Without an explicit [`SignOptions::reserved_size`], 16384 bytes are
 /// reserved (no signer is known here; [`sign`](super::sign) sizes the space
@@ -149,24 +155,20 @@ pub(crate) fn prepare_with<'a>(
     }
     let mut update = IncrementalUpdate::new(doc)?;
 
-    let existing = read::field_names(doc)?;
-    let field_name = match &options.field_name {
-        Some(n) if n.is_empty() || n.contains('.') => {
-            return Err(Error::InvalidInput("field names must be non-empty and contain no '.'"));
-        }
-        Some(n) if existing.contains(n) => {
-            return Err(Error::InvalidInput("a field with this name already exists"));
-        }
-        Some(n) => n.clone(),
-        None => (1..)
-            .map(|i| format!("Signature{i}"))
-            .find(|n| !existing.contains(n))
-            .unwrap_or_default(),
+    let target = if options.create_field {
+        let name = new_field_name(doc, options)?;
+        let page = doc.page(options.page)?;
+        let page_id = page
+            .id()
+            .ok_or(Error::InvalidInput("the target page is not an indirect object"))?;
+        Target::New(name, page, page_id)
+    } else {
+        Target::Existing(existing_field(doc, options)?)
     };
-    let page = doc.page(options.page)?;
-    let page_id = page
-        .id()
-        .ok_or(Error::InvalidInput("the target page is not an indirect object"))?;
+    let field_name = match &target {
+        Target::New(name, ..) => name.clone(),
+        Target::Existing(field) => field.name.clone(),
+    };
     let root_id = doc
         .trailer()
         .get("Root")
@@ -174,48 +176,57 @@ pub(crate) fn prepare_with<'a>(
         .ok_or(Error::InvalidInput("the catalog is not an indirect object"))?;
 
     let is_timestamp = sub_filter == SubFilter::EtsiRfc3161;
+    let permitted = read::docmdp_permissions(doc)?;
     if options.certification.is_some() {
         if is_timestamp {
             return Err(Error::InvalidInput("a document timestamp cannot certify a document"));
         }
-        if read::signatures(doc)?.iter().any(|s| s.signed) {
+        // ISO 32000-1 12.8.2.2.1: one certification, the first signed field.
+        if permitted.is_some() || read::signatures(doc)?.iter().any(|s| s.signed) {
             return Err(Error::InvalidInput(
                 "a certification signature must be the first signature",
             ));
         }
     }
+    // DocMDP (ISO 32000-1 12.8.2.2.2): P = 1 forbids any change, so a new
+    // signature would invalidate the certification. P = 2 and 3 permit
+    // signing. Document timestamps are always allowed: ISO 32000-2 Table 257
+    // does not count updates that only add a DSS or document timestamps.
+    if permitted == Some(DocMdpPermissions::NoChanges) && !is_timestamp {
+        return Err(Error::NotPermitted(
+            "the certification signature permits no changes (DocMDP P = 1): only document timestamps \
+             and validation data can be added",
+        ));
+    }
 
     let sig_id = update.allocate();
     let time = options.signing_time.unwrap_or_else(std::time::SystemTime::now);
-    let field_id = if options.additional_widgets.is_empty() {
-        // One appearance: a merged field and widget dictionary.
-        let rect = options.rect.unwrap_or_default();
-        let mut image = None;
-        let appearance_stream = match (&options.appearance, options.rect) {
-            (Some(look), Some(r)) if !is_timestamp => {
-                appearance::build(&mut update, r, look, default_lines(options, time), &mut image)
-            }
-            _ => empty_appearance(rect),
-        };
-        let appearance = update.add(appearance_stream);
-        let field_id = update.add(Object::Dictionary(field_dict(
-            &field_name,
-            sig_id,
-            page_id,
-            rect,
-            appearance,
-        )));
-        add_to_page(doc, &mut update, &page, page_id, &[field_id]);
-        field_id
-    } else {
-        if is_timestamp {
-            return Err(Error::InvalidInput("a document timestamp has no appearance"));
-        }
-        multi_widget_field(doc, &mut update, options, &field_name, sig_id, (page, page_id), time)?
-    };
-
     let mut catalog = doc.catalog()?;
-    let mut catalog_changed = add_to_acroform(doc, &mut update, &mut catalog, field_id);
+    let mut catalog_changed = match target {
+        Target::Existing(ref field) => {
+            // A document timestamp never gets an appearance.
+            let appearance = options.appearance.as_ref().filter(|_| !is_timestamp);
+            fill_field(
+                doc,
+                &mut update,
+                field,
+                appearance,
+                default_lines(options, time),
+                sig_id,
+            )?;
+            set_sig_flags(doc, &mut update, &mut catalog)
+        }
+        Target::New(ref name, ref page, page_id) => {
+            let field_id = if is_timestamp {
+                timestamp_field(doc, &mut update, options, name, sig_id, (page, page_id))?
+            } else if options.additional_widgets.is_empty() {
+                single_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), time)
+            } else {
+                multi_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), time)?
+            };
+            add_to_acroform(doc, &mut update, &mut catalog, field_id)
+        }
+    };
     if options.certification.is_some() {
         let mut perms = match catalog.get("Perms") {
             Some(p) => doc.resolve_dict(p).unwrap_or_default(),
@@ -229,7 +240,13 @@ pub(crate) fn prepare_with<'a>(
         update.set(root_id, Object::Dictionary(catalog));
     }
 
-    let (body, contents_at, byte_range_at) = signature_body(options, sub_filter, capacity, time);
+    // Filling a locked field: the signature carries the lock (FieldMDP).
+    let lock = match &target {
+        Target::Existing(field) if !is_timestamp => read::field_lock(doc, &field.dict),
+        _ => None,
+    };
+    let (body, contents_at, byte_range_at) =
+        signature_body(options, sub_filter, capacity, time, lock.as_ref(), root_id);
     update.set_raw(sig_id, body);
     let written = update.write_appended_with_offsets()?;
     let original = doc.data();
@@ -258,6 +275,257 @@ pub(crate) fn prepare_with<'a>(
         capacity,
         field_name,
     })
+}
+
+/// Where the signature goes.
+enum Target<'a> {
+    /// A new field: its name and page.
+    New(String, Page<'a>, ObjId),
+    /// An existing, unsigned signature field.
+    Existing(read::Field<'a>),
+}
+
+/// The name of a new field: [`SignOptions::field_name`], which must be
+/// free, or the first free `SignatureN`.
+fn new_field_name(doc: &Document<'_>, options: &SignOptions) -> Result<String> {
+    let existing = read::field_names(doc)?;
+    match &options.field_name {
+        Some(n) if n.is_empty() || n.contains('.') => {
+            Err(Error::InvalidInput("field names must be non-empty and contain no '.'"))
+        }
+        Some(n) if existing.contains(n) => Err(Error::InvalidInput("a field with this name already exists")),
+        Some(n) => Ok(n.clone()),
+        None => Ok((1..)
+            .map(|i| format!("Signature{i}"))
+            .find(|n| !existing.contains(n))
+            .unwrap_or_default()),
+    }
+}
+
+/// The existing field named by [`SignOptions::field_name`]: it must be an
+/// unsigned signature field that no earlier signature locks.
+fn existing_field<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<read::Field<'a>> {
+    if options.rect.is_some() || !options.additional_widgets.is_empty() {
+        return Err(Error::InvalidInput(
+            "an existing field keeps its widgets: rect and additional widgets are only for new fields",
+        ));
+    }
+    let name = options
+        .field_name
+        .as_deref()
+        .ok_or(Error::InvalidInput("signing an existing field needs its name"))?;
+    let field = read::find_field(doc, name)?.ok_or(Error::InvalidInput("no field with this name"))?;
+    if field.field_type.as_deref() != Some(&b"Sig"[..]) {
+        return Err(Error::InvalidInput("the field is not a signature field"));
+    }
+    if field.has_value(doc) {
+        return Err(Error::InvalidInput("the signature field is already signed"));
+    }
+    if field.id.is_none() {
+        return Err(Error::InvalidInput("the signature field is not an indirect object"));
+    }
+    // ISO 32000-1 12.8.2.4: filling the field would change a locked field.
+    if read::is_locked(doc, &field.name)? {
+        return Err(Error::NotPermitted(
+            "the field is locked by an earlier signature (FieldMDP)",
+        ));
+    }
+    Ok(field)
+}
+
+/// Fills an existing signature field: sets `/V` and, with an appearance,
+/// gives every widget of the field (itself if merged, or its `/Kids`
+/// without `/T`) that appearance sized to its own `/Rect`. Zero-size
+/// widgets and, without an appearance, all widgets are left untouched.
+fn fill_field<'a>(
+    doc: &Document<'a>,
+    update: &mut IncrementalUpdate<'_, 'a>,
+    field: &read::Field<'a>,
+    appearance: Option<&appearance::Appearance>,
+    lines: Vec<String>,
+    sig_id: ObjId,
+) -> Result<()> {
+    let field_id = field
+        .id
+        .ok_or(Error::InvalidInput("the signature field is not an indirect object"))?;
+    let mut dict = field.dict.clone();
+    dict.insert(key("V"), Object::Reference(sig_id));
+    if let Some(look) = appearance {
+        let mut looks = Looks {
+            look,
+            lines,
+            image: None,
+            by_size: HashMap::new(),
+        };
+        match dict.get("Kids").cloned() {
+            None => {
+                looks.apply(doc, update, &mut dict);
+            }
+            Some(kids) => {
+                let (array_id, mut items) = match kids {
+                    Object::Reference(id) => match doc.deref(&kids) {
+                        Ok(Object::Array(items)) => (Some(id), items),
+                        _ => (None, Vec::new()),
+                    },
+                    Object::Array(items) => (None, items),
+                    _ => (None, Vec::new()),
+                };
+                let mut direct_changed = false;
+                for kid in &mut items {
+                    match kid {
+                        Object::Reference(id) => {
+                            if let Ok(mut widget) = doc.resolve_dict(&Object::Reference(*id)) {
+                                if !widget.contains_key("T") && looks.apply(doc, update, &mut widget) {
+                                    update.set(*id, Object::Dictionary(widget));
+                                }
+                            }
+                        }
+                        Object::Dictionary(widget) if !widget.contains_key("T") => {
+                            direct_changed |= looks.apply(doc, update, widget);
+                        }
+                        _ => {}
+                    }
+                }
+                if direct_changed {
+                    match array_id {
+                        Some(id) => update.set(id, Object::Array(items)),
+                        None => dict.insert(key("Kids"), Object::Array(items)),
+                    }
+                }
+            }
+        }
+    }
+    update.set(field_id, Object::Dictionary(dict));
+    Ok(())
+}
+
+/// Appearances for the widgets of an existing field: one stream per size,
+/// the image stored once.
+struct Looks<'l> {
+    look: &'l appearance::Appearance,
+    lines: Vec<String>,
+    image: Option<ObjId>,
+    by_size: HashMap<(u64, u64), ObjId>,
+}
+
+impl Looks<'_> {
+    /// Sets the widget's `/AP` to the appearance sized to its `/Rect`.
+    /// Returns `false` (and leaves it alone) for zero-size widgets.
+    fn apply<'a>(&mut self, doc: &Document<'a>, update: &mut IncrementalUpdate<'_, 'a>, widget: &mut Dict<'a>) -> bool {
+        let Some(rect) = widget_rect(doc, widget) else {
+            return false;
+        };
+        let size = (rect.width().to_bits(), rect.height().to_bits());
+        let id = match self.by_size.get(&size) {
+            Some(&id) => id,
+            None => {
+                let stream = appearance::build(update, rect, self.look, self.lines.clone(), &mut self.image);
+                let id = update.add(stream);
+                self.by_size.insert(size, id);
+                id
+            }
+        };
+        let mut ap = Dict::new();
+        ap.insert(key("N"), Object::Reference(id));
+        widget.insert(key("AP"), Object::Dictionary(ap));
+        true
+    }
+}
+
+/// A widget's `/Rect`, if it has a non-zero area.
+fn widget_rect<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option<Rect> {
+    let Ok(Object::Array(r)) = doc.deref(widget.get("Rect")?) else {
+        return None;
+    };
+    let n: Vec<f64> = r.iter().filter_map(|v| doc.deref(v).ok()?.as_f64()).collect();
+    let [x0, y0, x1, y1] = n[..] else { return None };
+    let rect = Rect::new(x0, y0, x1, y1);
+    (rect.width() > 0.0 && rect.height() > 0.0 && rect.width().is_finite() && rect.height().is_finite()).then_some(rect)
+}
+
+/// Sets the AcroForm `/SigFlags` for an existing field, writing the
+/// AcroForm only if they change. Returns `true` if `catalog` was modified.
+fn set_sig_flags<'a>(doc: &Document<'a>, update: &mut IncrementalUpdate<'_, 'a>, catalog: &mut Dict<'a>) -> bool {
+    let set = |form: &mut Dict<'a>| {
+        let flags = form
+            .get("SigFlags")
+            .and_then(|f| doc.deref(f).ok())
+            .and_then(|f| f.as_i64())
+            .unwrap_or(0);
+        if flags & SIG_FLAGS == SIG_FLAGS {
+            return false;
+        }
+        form.insert(key("SigFlags"), Object::Integer(flags | SIG_FLAGS));
+        true
+    };
+    match catalog.get("AcroForm").cloned() {
+        Some(Object::Reference(id)) => {
+            if let Ok(mut form) = doc.resolve_dict(&Object::Reference(id)) {
+                if set(&mut form) {
+                    update.set(id, Object::Dictionary(form));
+                }
+            }
+            false
+        }
+        Some(Object::Dictionary(mut form)) => {
+            let changed = set(&mut form);
+            if changed {
+                catalog.insert(key("AcroForm"), Object::Dictionary(form));
+            }
+            changed
+        }
+        // The field was found through the AcroForm, so this does not happen.
+        _ => false,
+    }
+}
+
+/// A new document timestamp field: a zero-size widget without `/AP`, only
+/// the data needed to add a document timestamp, so validators see an LTA
+/// update, not a form change (ISO 32000-2 Table 257). PDF/A-2/3 exempt
+/// zero-size annotations from the `/AP` requirement.
+fn timestamp_field<'a>(
+    doc: &Document<'a>,
+    update: &mut IncrementalUpdate<'_, 'a>,
+    options: &SignOptions,
+    field_name: &str,
+    sig_id: ObjId,
+    (page, page_id): (&Page<'a>, ObjId),
+) -> Result<ObjId> {
+    if !options.additional_widgets.is_empty() {
+        return Err(Error::InvalidInput("a document timestamp has no appearance"));
+    }
+    let field = field_dict(field_name, sig_id, page_id, Rect::default(), None);
+    let field_id = update.add(Object::Dictionary(field));
+    add_to_page(doc, update, page, page_id, &[field_id]);
+    Ok(field_id)
+}
+
+/// A new field with one widget: a merged field and widget dictionary.
+fn single_widget_field<'a>(
+    doc: &Document<'a>,
+    update: &mut IncrementalUpdate<'_, 'a>,
+    options: &SignOptions,
+    field_name: &str,
+    sig_id: ObjId,
+    (page, page_id): (&Page<'a>, ObjId),
+    time: std::time::SystemTime,
+) -> ObjId {
+    let rect = options.rect.unwrap_or_default();
+    let mut image = None;
+    let appearance_stream = match (&options.appearance, options.rect) {
+        (Some(look), Some(r)) => appearance::build(update, r, look, default_lines(options, time), &mut image),
+        _ => empty_appearance(rect),
+    };
+    let appearance = update.add(appearance_stream);
+    let field_id = update.add(Object::Dictionary(field_dict(
+        field_name,
+        sig_id,
+        page_id,
+        rect,
+        Some(appearance),
+    )));
+    add_to_page(doc, update, page, page_id, &[field_id]);
+    field_id
 }
 
 fn key(k: &str) -> Name<'static> {
@@ -316,7 +584,7 @@ fn empty_appearance(rect: Rect) -> Object<'static> {
 }
 
 /// The merged signature field and widget annotation.
-fn field_dict(field_name: &str, sig: ObjId, page: ObjId, rect: Rect, appearance: ObjId) -> Dict<'static> {
+fn field_dict(field_name: &str, sig: ObjId, page: ObjId, rect: Rect, appearance: Option<ObjId>) -> Dict<'static> {
     let mut field = Dict::new();
     field.insert(key("Type"), name("Annot"));
     field.insert(key("Subtype"), name("Widget"));
@@ -330,17 +598,20 @@ fn field_dict(field_name: &str, sig: ObjId, page: ObjId, rect: Rect, appearance:
     field
 }
 
-/// A widget annotation (one appearance of the signature).
-fn widget_dict(page: ObjId, rect: Rect, appearance: ObjId) -> Dict<'static> {
+/// A widget annotation (one appearance of the signature), with an `/AP`
+/// unless `appearance` is `None`.
+fn widget_dict(page: ObjId, rect: Rect, appearance: Option<ObjId>) -> Dict<'static> {
     let mut widget = Dict::new();
     widget.insert(key("Type"), name("Annot"));
     widget.insert(key("Subtype"), name("Widget"));
     widget.insert(key("Rect"), rect_array(rect));
     widget.insert(key("F"), Object::Integer(WIDGET_FLAGS));
     widget.insert(key("P"), Object::Reference(page));
-    let mut ap = Dict::new();
-    ap.insert(key("N"), Object::Reference(appearance));
-    widget.insert(key("AP"), Object::Dictionary(ap));
+    if let Some(appearance) = appearance {
+        let mut ap = Dict::new();
+        ap.insert(key("N"), Object::Reference(appearance));
+        widget.insert(key("AP"), Object::Dictionary(ap));
+    }
     widget
 }
 
@@ -356,7 +627,7 @@ fn multi_widget_field<'a>(
     options: &SignOptions,
     field_name: &str,
     sig_id: ObjId,
-    first_page: (Page<'a>, ObjId),
+    first_page: (&Page<'a>, ObjId),
     time: std::time::SystemTime,
 ) -> Result<ObjId> {
     let field_id = update.allocate();
@@ -366,7 +637,7 @@ fn multi_widget_field<'a>(
     let mut appearances: HashMap<(bool, u64, u64), ObjId> = HashMap::new();
     // Pages in first-use order, each with its widgets.
     let mut pages: Vec<(usize, Page<'a>, ObjId, Vec<ObjId>)> =
-        vec![(options.page, first_page.0, first_page.1, Vec::new())];
+        vec![(options.page, first_page.0.clone(), first_page.1, Vec::new())];
     let places = std::iter::once((options.page, options.rect))
         .chain(options.additional_widgets.iter().map(|w| (w.page, Some(w.rect))));
     let mut kids = Vec::new();
@@ -397,7 +668,7 @@ fn multi_widget_field<'a>(
                 id
             }
         };
-        let mut widget = widget_dict(pages[slot].2, r, appearance);
+        let mut widget = widget_dict(pages[slot].2, r, Some(appearance));
         widget.insert(key("Parent"), Object::Reference(field_id));
         let widget_id = update.add(Object::Dictionary(widget));
         pages[slot].3.push(widget_id);
@@ -509,6 +780,8 @@ fn signature_body(
     sub_filter: SubFilter,
     capacity: usize,
     time: std::time::SystemTime,
+    lock: Option<&read::FieldLock>,
+    root: ObjId,
 ) -> (Vec<u8>, usize, usize) {
     let is_timestamp = sub_filter == SubFilter::EtsiRfc3161;
     let mut b = Vec::with_capacity(2 * capacity + 512);
@@ -531,14 +804,34 @@ fn signature_body(
         b.extend_from_slice(b" >>");
         return (b, contents_at, byte_range_at);
     }
+    // Signature references (ISO 32000-1 12.8.1, Table 253).
+    let mut references: Vec<Vec<u8>> = Vec::new();
     if let Some(p) = options.certification {
-        b.extend_from_slice(
+        references.push(
             format!(
-                " /Reference [<< /Type /SigRef /TransformMethod /DocMDP /TransformParams << /Type /TransformParams /P {} /V /1.2 >> >>]",
+                "<< /Type /SigRef /TransformMethod /DocMDP /TransformParams << /Type /TransformParams /P {} /V /1.2 >> >>",
                 p.level()
             )
-            .as_bytes(),
+            .into_bytes(),
         );
+    }
+    if let Some(lock) = lock {
+        // The field's lock, as FieldMDP transform parameters (Table 256);
+        // /Data is required for FieldMDP: the document catalog.
+        let mut r =
+            b"<< /Type /SigRef /TransformMethod /FieldMDP /TransformParams << /Type /TransformParams /Action ".to_vec();
+        write_object(&mut r, &name(&String::from_utf8_lossy(&lock.action)));
+        if let Some(fields) = &lock.fields {
+            r.extend_from_slice(b" /Fields ");
+            write_object(&mut r, &Object::Array(fields.clone()));
+        }
+        r.extend_from_slice(format!(" /V /1.2 >> /Data {} {} R >>", root.number, root.generation).as_bytes());
+        references.push(r);
+    }
+    if !references.is_empty() {
+        b.extend_from_slice(b" /Reference [");
+        b.extend_from_slice(&references.join(&b' '));
+        b.push(b']');
     }
     let entries = [
         ("M", Some(pdf_date(time))),

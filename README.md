@@ -149,12 +149,19 @@ cargo run --release --features pades --example verify -- file.pdf   # verify sig
 | Certificate trust (chain building to trusted roots, revocation checking) | ❌ reported as "not checked" |
 | Visible appearance: generated or custom text lines, optional JPEG image | ✅ |
 | Certification signatures (DocMDP, permission levels 1–3) | ✅ |
+| DocMDP honoured when signing (`Document::docmdp_permissions`): with P = 1 new signatures are refused (`Error::NotPermitted`) while document timestamps and DSS updates stay allowed (ISO 32000-2 Table 257); P = 2/3 allow signing; a certification must be the first signature. Reads `/Perms /DocMDP`, DocMDP signature references and PDF 2.0 field-lock `/P` (most restrictive wins) | ✅ |
 | PKCS#11 tokens (`pkcs11`): RSA and ECDSA keys on HSMs and smart cards | ✅ |
-| Field locks (FieldMDP), RSASSA-PSS, PKCS#12 key files, fetching OCSP/CRL from the network | ❌ |
+| Signing pre-existing empty signature fields (`SignOptions::with_create_field(false)` + the field's fully qualified name), in a new revision; errors if the field is missing, not a signature field or already signed (and, when creating, if the name exists). Widgets stay in place; with an appearance, each gets it sized to its own rectangle | ✅ |
+| Field locks (FieldMDP): a filled field's `/Lock` becomes the signature's FieldMDP reference; fields locked by earlier signatures (`All` / `Include` / `Exclude`) cannot be signed | ✅ |
+| Seed values (`/SV` constraints), RSASSA-PSS, PKCS#12 key files, fetching OCSP/CRL from the network | ❌ |
 | Signing encrypted or repaired documents | ❌ rejected explicitly |
 
 **External validation:**
 - **pyHanko 0.38**, trusting only the test root, reports pdfrs signatures at every PAdES level as intact, valid and trusted, with valid timestamps and a passing DocMDP check.
+  - Its difference analysis rates DSS and document-timestamp revisions as LTA updates, so they keep a P = 1 certification valid.
+  - An invisible approval signature after a P = 2 certification is rated "form filling", which is permitted.
+  - A *visible* approval signature in a **new** field after a certification is permitted by the spec (and Acrobat) but rejected by pyHanko's default policy, which is stricter on purpose (`allow_new_visible_after_certify`).
+  - Visible signatures in **pre-existing** fields of a certified form pass pyHanko's default policy. pyHanko also reads back the FieldMDP lock written from the field's `/Lock`.
 - **On the real-world corpus,** pdfrs verification agrees with pyHanko on every third-party signature, including multi-revision documents.
 - **Structure:** MuPDF opens every prepared document without repair or warnings, and pypdf reads it in strict mode without warnings.
 

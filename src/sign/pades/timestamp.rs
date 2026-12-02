@@ -227,6 +227,9 @@ impl TimestampClient for LocalTimestampAuthority {
 /// `options` controls the field name, page and reserved size (default
 /// 12288 bytes: the token size depends on the authority); signer metadata is
 /// not used by document timestamps.
+///
+/// Allowed on certified documents that permit no changes (DocMDP P = 1):
+/// ISO 32000-2 Table 257 does not count document timestamps as changes.
 pub fn timestamp_document(
     doc: &Document<'_>,
     client: &dyn TimestampClient,

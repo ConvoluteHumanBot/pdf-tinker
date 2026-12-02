@@ -32,6 +32,7 @@ fn exercise(data: &[u8]) {
         let _ = extractor.search("o", &pdfrs::text::SearchOptions::default());
         let _ = extractor.page_glyphs(0);
         let _ = doc.signatures();
+        let _ = doc.docmdp_permissions();
         let options = pdfrs::sign::SignOptions::default().with_reserved_size(16);
         if let Ok(prepared) = pdfrs::sign::prepare(&doc, &options) {
             assert_eq!(prepared.signed_data().len() + 2 + 2 * 16, prepared.to_vec().len());
@@ -47,6 +48,15 @@ fn exercise(data: &[u8]) {
             let signed = prepared.embed(&[1]).expect("fits the reserved space");
             let reread = Document::parse(&signed).expect("signed output with widgets parses");
             let _ = reread.signatures();
+        }
+        // Filling an existing field (the usual names of empty fields).
+        for name in ["Signature1", "Signature2", "Approvals.Manager"] {
+            let existing = options.clone().with_create_field(false).with_field_name(name);
+            if let Ok(prepared) = pdfrs::sign::prepare(&doc, &existing) {
+                let signed = prepared.embed(&[1]).expect("fits the reserved space");
+                let reread = Document::parse(&signed).expect("signed existing field parses");
+                let _ = reread.signatures();
+            }
         }
         #[cfg(feature = "pades")]
         {

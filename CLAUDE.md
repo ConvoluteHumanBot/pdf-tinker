@@ -74,7 +74,8 @@ src/
                       /ByteRange, certification (DocMDP), DocTimeStamp; PreparedSignature borrows the
                       original bytes and owns only the new revision; appearance.rs: visible appearance
                       (text + JPEG); Signer trait + sign(); read.rs: Document::signatures (field tree,
-                      coverage); date.rs: PDF dates without external crates
+                      coverage), Document::docmdp_permissions (checked in prepare_with);
+                      date.rs: PDF dates without external crates
     └── pades/        (feature `pades`) keys.rs: DigestAlgorithm, RawSigner, PrivateKey (PKCS#8),
                       Certificate (wrappers: RustCrypto types never in the public API); cms.rs: SignedData
                       builder + CmsSigner (PAdES/PKCS#7); timestamp.rs: TimestampClient, token fetch/check,
@@ -157,7 +158,7 @@ Next (see the README roadmap):
   - **Never modify the original bytes.** Updates only append.
   - **The new xref section matches the kind of the newest one.**
   - **Repaired documents are refused.**
-  - **Only these objects are touched:** the target page(s) (or their `/Annots` arrays; each page once, however many widgets it gets), the AcroForm (or its `/Fields` array) and the catalog (only when the AcroForm is created or direct).
+  - **Only these objects are touched:** the target page(s) (or their `/Annots` arrays; each page once, however many widgets it gets), the AcroForm (or its `/Fields` array) and the catalog (only when the AcroForm is created or direct). When filling an existing field: the field, its widgets (only with an appearance) and the AcroForm/catalog only if `/SigFlags` change.
   - **Checked on the corpus** (`corpus_documents_can_be_signed`: signs every document and checks parse, original-bytes prefix, whole-file coverage and unchanged text) and against MuPDF and pypdf (all corpus documents open without repair or warnings).
 - [x] Signing backend (feature `pades`, approved 2026-12-01): RustCrypto pure-Rust crates, chosen because the machine has no usable C toolchain for ring/aws-lc/openssl and for safety. These are the stable generation (`cms` 0.2, `der` 0.7, `x509-cert` 0.2, `rsa` 0.9, `p256`/`p384` 0.13, `sha2` 0.10); migrate when `cms` 0.3 is final.
   - **Signing:** PAdES B-B/B-T/B-LT/B-LTA, PKCS#7.
@@ -174,7 +175,15 @@ Next (see the README roadmap):
   - [x] ECDSA P-256 recommended (docs, README) when users control the key: key op ~0.09 ms vs ~0.8 ms for RSA-2048. The algorithm is the user's certificate's, never chosen by pdfrs. pdf-bench runs both (`--key p256`). OpenPDF's ECDSA output labels the algorithm with id-ecPublicKey (pyHanko rejects it; the value is correct).
   - [x] One signature, many appearances: `SignOptions::additional_widgets` / `with_additional_widget(page, rect)`. With extras the field is a separate dictionary (`/FT /Sig /T /V /Kids`) and each widget has `/Parent`; without extras the merged field+widget output is byte-identical to before (checked on the corpus). Image and same-size appearance streams are shared. Rejected for document timestamps. 50 appearances: ~50× faster than 50 signatures.
   - [x] Several signatures in one go: `pades::sign_many(doc, &[(options, &signer)])`. Keeps one running `Hasher` per digest algorithm over the bytes already final (each new revision is prepared on a re-parsed buffer, then appended); each signature hashes only its own revision on a clone of that state and is signed with `CmsSigner::sign_digest`. Output is byte-identical to repeated `pades::sign` (test with deterministic P-256 signatures). 10 signatures on 52 MB: 48 ms vs 378 ms.
-- [ ] Later: certificate trust validation (chains, OCSP/CRL checking), FieldMDP, RSASSA-PSS, PKCS#12.
+- [x] DocMDP honoured when signing (maintainer's request, 2026-12-02). `read::docmdp_permissions` takes the most restrictive of `/Perms /DocMDP` (P default 2), DocMDP signature references, and the PDF 2.0 `/Lock /P` of signed fields; invalid P reads as 1. `prepare_with` (so every signing path) refuses new signatures under P = 1 (`Error::NotPermitted`) but allows document timestamps (ISO 32000-2 Table 257); DSS updates never check.
+  - **Document timestamps add only a zero-size widget without `/AP`.** An appearance stream makes pyHanko rate the revision "form filling" instead of an LTA update, which breaks P = 1. PDF/A-2/3 exempt zero-size annotations from `/AP`.
+  - **pyHanko's default diff policy rejects *visible* new signature fields after any certification.** It says itself that this is stricter than Acrobat; the spec permits it under P = 2/3. Invisible ones pass. Checked with `write_samples` (`certified_approved*.pdf`, `certified_p1_lta.pdf`).
+- [x] Signing pre-existing empty signature fields (maintainer's request, 2026-12-02).
+  - **API:** `SignOptions::create_field`, default `true` = old behaviour. `false` needs `field_name` (fully qualified) naming an existing, unsigned, indirect signature field, otherwise `InvalidInput`.
+  - **Revision contents:** only the field (`/V`), the AcroForm (only if `/SigFlags` change) and, with an appearance, the widgets (`/AP` sized to each `/Rect`, zero-size skipped). The page is not rewritten. `rect` / `additional_widgets` are rejected, `page` is ignored.
+  - **FieldMDP:** the field's `/Lock` → FieldMDP signature reference (`/Action`, `/Fields`, `/Data` = catalog). `read::is_locked` refuses fields locked by earlier signatures (`NotPermitted`); a listed name also covers its descendants.
+  - **External check:** pyHanko's default policy accepts visible approvals in existing fields of a certified form (`existing_fields.pdf`) and reads the FieldMDP spec back.
+- [ ] Later: certificate trust validation (chains, OCSP/CRL checking), seed values (`/SV`), RSASSA-PSS, PKCS#12.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
