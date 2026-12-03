@@ -86,7 +86,8 @@ src/
 │                     comb/multiline/list layouts, /MK look); flatten.rs: form::flatten /
 │                     flatten_all_except / remove (+ _appended), FlattenOptions: appearances drawn into
 │                     the page content (12.5.5 placement, /OC), fields and widgets removed from the tree,
-│                     /Annots and /CO
+│                     /Annots and /CO; structure.rs: logical structure of flattened/removed widgets (marked
+│                     content + PrintField in their /Form elements, parent tree)
 └── sign/             (feature `sign`) prepare.rs: field/widget/Sig dict with /Contents placeholder and
                       /ByteRange, certification (DocMDP), DocTimeStamp; PreparedSignature borrows the
                       original bytes and owns only the new revision; appearance.rs: visible-signature
@@ -265,7 +266,8 @@ Next (see the README roadmap):
     - **Refused:** signed signature fields, FieldMDP locks, any certified document.
     - **Checked:** MuPDF renders of every corpus page are pixel-identical before and after flattening; pypdf strict reads every result without warnings.
     - **Fix shared with filling:** clearing a field needs no font.
-  - **Not done yet:** adding fields, writing rich text; flattening does not update the structure tree of tagged PDFs.
+  - **Step 8 merged (PR #7):** tagged documents keep their structure. A flattened widget's `/Form` element holds the drawing as marked content (MCID in the page's parent-tree entry) with `/PrintField` attributes; untagged widgets are drawn as artifacts; removed widgets (and elements left empty) leave the tree. veraPDF PDF/UA-1: no new failures on synthetic and tagged corpus documents. Not handled: a changed parent tree is rewritten as one flat node, stale `/IDTree` entries stay, a direct `/StructTreeRoot` counts as untagged.
+  - **Not done yet:** adding fields, writing rich text.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
