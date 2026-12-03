@@ -79,9 +79,10 @@ src/
 ├── form/             (feature `form`, not default) mod.rs: public types (FormField, FieldType, FieldValue,
 │                     FieldFlags, ChoiceOption, FieldWidget) + Document::form_fields; read.rs: reading
 │                     (inherited attributes, lenient values, widget pages); fill.rs: form::fill /
-│                     fill_appended, FillOptions, AppearanceMode (incremental update, DocMDP/FieldMDP);
-│                     appearance.rs: generated text/choice appearances (/DA font from /DR or standard 14,
-│                     caller TrueTypeFont fallback, comb/multiline/list layouts, /MK look)
+│                     fill_appended, form::reset / reset_appended, FillOptions (incl. remove_xfa),
+│                     AppearanceMode (incremental update, DocMDP/FieldMDP); appearance.rs: generated
+│                     text/choice appearances (/DA font from /DR or standard 14, caller TrueTypeFont,
+│                     comb/multiline/list layouts, /MK look); pdfa.rs: PDF/A detection (XMP pdfaid:part)
 └── sign/             (feature `sign`) prepare.rs: field/widget/Sig dict with /Contents placeholder and
                       /ByteRange, certification (DocMDP), DocTimeStamp; PreparedSignature borrows the
                       original bytes and owns only the new revision; appearance.rs: visible-signature
@@ -246,7 +247,14 @@ Next (see the README roadmap):
   - **Step 1 merged (PR #1):** shared code moved to `appearance/` and `acroform.rs`, signing unchanged.
   - **Steps 2–4 merged (PR #2):** `Document::form_fields`; `form::fill` / `fill_appended` (incremental update, DocMDP P = 1 and FieldMDP locks refused, read-only only with `FillOptions::with_fill_read_only`, XFA refused); generated appearances (`AppearanceMode::Generate`, default) with the `/DA` font or a caller `TrueTypeFont`. Text that doesn't fit is refused, never cut: the same rule as visible signatures (if it ever changes, it changes for both). New `Error::FormField`. Clippy is clean in five combinations (all, default, none, `form` only, `sign` only).
   - **Corpus:** field names and values agree with pypdf on all 145 fields; filling keeps the original bytes and the extracted text. One private document is refused with generated appearances (two fields too small for their fixed `/DA` size).
-  - **Next (step 5):** reset, XFA option, pyHanko/veraPDF checks.
+  - **Step 5 merged (PR #3):**
+    - **Reset:** `form::reset` restores defaults, like a reset-form action.
+    - **XFA:** hybrid forms are filled only with `FillOptions::remove_xfa` (refused in certified documents); dynamic XFA is always refused.
+    - **Fonts and PDF/A:** pdfrs bundles no font (maintainer, 2026-12-03; bundling Liberation fonts was declined). With a caller font, non-embedded field fonts are not used. PDF/A documents (XMP `pdfaid:part`) need embedded fonts (a caller font when the field's is not) and refuse `/NeedAppearances`.
+    - **pyHanko:** rates certified fills and resets as form filling, except radio buttons and multi-select list boxes. Those hit limits of its default diff policy (widgets without `/T`, `/I`), where pdfrs follows ISO 32000; not pursued.
+    - **veraPDF:** filled PDF/A-2b forms with an embedded font conform (also level U).
+    - **Re-run:** `PDFRS_PADES_OUT=<dir> PDFRS_PDFA_ICC=<icc> [PDFRS_PDFA_FONT=<ttf>] cargo test --all-features --test pades write_`, then pyHanko on `<dir>/forms/*.pdf` (trust `root.pem`) and `verapdf --flavour 2b <dir>/forms/pdfa_*.pdf`.
+  - **Not done yet:** flattening, adding and removing fields, writing rich text.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
