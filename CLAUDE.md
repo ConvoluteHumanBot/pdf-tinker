@@ -83,7 +83,10 @@ src/
 │                     fill_appended, form::reset / reset_appended, FillOptions (incl. remove_xfa),
 │                     AppearanceMode (incremental update, DocMDP/FieldMDP); appearance.rs: generated
 │                     text/choice appearances (/DA font from /DR or standard 14, caller TrueTypeFont,
-│                     comb/multiline/list layouts, /MK look)
+│                     comb/multiline/list layouts, /MK look); flatten.rs: form::flatten /
+│                     flatten_all_except / remove (+ _appended), FlattenOptions: appearances drawn into
+│                     the page content (12.5.5 placement, /OC), fields and widgets removed from the tree,
+│                     /Annots and /CO
 └── sign/             (feature `sign`) prepare.rs: field/widget/Sig dict with /Contents placeholder and
                       /ByteRange, certification (DocMDP), DocTimeStamp; PreparedSignature borrows the
                       original bytes and owns only the new revision; appearance.rs: visible-signature
@@ -256,7 +259,13 @@ Next (see the README roadmap):
     - **veraPDF:** filled PDF/A-2b forms with an embedded font conform (also level U).
     - **Re-run:** `PDFRS_PADES_OUT=<dir> PDFRS_PDFA_ICC=<icc> [PDFRS_PDFA_FONT=<ttf>] cargo test --all-features --test pades write_`, then pyHanko on `<dir>/forms/*.pdf` (trust `root.pem`) and `verapdf --flavour 2b <dir>/forms/pdfa_*.pdf`.
   - **Step 6 merged (PR #4):** signing follows the same appearance-font rules: PDF/A documents refuse visible-signature text without `Appearance::font`, and characters Helvetica/WinAnsi can't draw are `MissingGlyph` instead of `?`. The PDF/A reader moved to `appearance/pdfa.rs`. veraPDF 2b: every signing and form PDF/A sample conforms.
-  - **Not done yet:** flattening, adding and removing fields, writing rich text.
+  - **Step 7 merged (PR #6):** flattening and removal (maintainer, 2026-12-03: partial is the default).
+    - **API:** `form::flatten(doc, names)` flattens only the fields named (a name covers the fields below it); `flatten_all_except(doc, keep)` flattens everything else (signature and locked fields always kept); `remove` drops fields without drawing.
+    - **Drawing:** appearances are drawn as viewers place them (BBox/Matrix fitted to Rect), optional content is kept and hidden widgets are skipped. Missing appearances, or stale ones under `/NeedAppearances`, are generated first.
+    - **Refused:** signed signature fields, FieldMDP locks, any certified document.
+    - **Checked:** MuPDF renders of every corpus page are pixel-identical before and after flattening; pypdf strict reads every result without warnings.
+    - **Fix shared with filling:** clearing a field needs no font.
+  - **Not done yet:** adding fields, writing rich text; flattening does not update the structure tree of tagged PDFs.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
