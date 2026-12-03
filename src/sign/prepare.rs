@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use super::date::pdf_date;
 use super::{DocMdpPermissions, SignOptions, SignedData, SubFilter, appearance};
 use super::{read, seed};
+use crate::acroform;
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::geom::Rect;
@@ -192,7 +193,7 @@ pub(crate) fn prepare_with<'a>(
         .ok_or(Error::InvalidInput("the catalog is not an indirect object"))?;
 
     let is_timestamp = sub_filter == SubFilter::EtsiRfc3161;
-    let permitted = read::docmdp_permissions(doc)?;
+    let permitted = acroform::docmdp_permissions(doc)?;
     if options.certification.is_some() {
         if is_timestamp {
             return Err(Error::InvalidInput("a document timestamp cannot certify a document"));
@@ -219,7 +220,7 @@ pub(crate) fn prepare_with<'a>(
     let (seed, lock_p) = match &target {
         Target::Existing(field) => (
             seed::of_field(doc, &field.dict),
-            read::lock_permissions(doc, &field.dict),
+            acroform::lock_permissions(doc, &field.dict),
         ),
         Target::New(..) => (None, None),
     };
@@ -259,7 +260,7 @@ pub(crate) fn prepare_with<'a>(
             } else {
                 multi_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), lock_id)?
             };
-            let lock = lock_id.and_then(|_| read::lock_params(doc, &new_lock()));
+            let lock = lock_id.and_then(|_| acroform::lock_params(doc, &new_lock()));
             (add_to_acroform(doc, &mut update, &mut catalog, field_id), lock)
         }
     };
@@ -313,13 +314,13 @@ enum Target<'a> {
     /// A new field: its name and page.
     New(String, Page<'a>, ObjId),
     /// An existing, unsigned signature field.
-    Existing(read::Field<'a>),
+    Existing(acroform::Field<'a>),
 }
 
 /// The name of a new field: [`SignOptions::field_name`], which must be
 /// free, or the first free `SignatureN`.
 fn new_field_name(doc: &Document<'_>, options: &SignOptions) -> Result<String> {
-    let existing = read::field_names(doc)?;
+    let existing = acroform::field_names(doc)?;
     match &options.field_name {
         Some(n) if n.is_empty() || n.contains('.') => {
             Err(Error::InvalidInput("field names must be non-empty and contain no '.'"))
@@ -335,7 +336,7 @@ fn new_field_name(doc: &Document<'_>, options: &SignOptions) -> Result<String> {
 
 /// The existing field named by [`SignOptions::field_name`]: it must be an
 /// unsigned signature field that no earlier signature locks.
-fn existing_field<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<read::Field<'a>> {
+fn existing_field<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<acroform::Field<'a>> {
     if options.rect.is_some() || !options.additional_widgets.is_empty() {
         return Err(Error::InvalidInput(
             "an existing field keeps its widgets: rect and additional widgets are only for new fields",
@@ -345,7 +346,7 @@ fn existing_field<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<read:
         .field_name
         .as_deref()
         .ok_or(Error::InvalidInput("signing an existing field needs its name"))?;
-    let field = read::find_field(doc, name)?.ok_or(Error::InvalidInput("no field with this name"))?;
+    let field = acroform::find_field(doc, name)?.ok_or(Error::InvalidInput("no field with this name"))?;
     if field.field_type.as_deref() != Some(&b"Sig"[..]) {
         return Err(Error::InvalidInput("the field is not a signature field"));
     }
@@ -356,7 +357,7 @@ fn existing_field<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<read:
         return Err(Error::InvalidInput("the signature field is not an indirect object"));
     }
     // ISO 32000-1 12.8.2.4: filling the field would change a locked field.
-    if read::is_locked(doc, &field.name)? {
+    if acroform::is_locked(doc, &field.name)? {
         return Err(Error::NotPermitted(
             "the field is locked by an earlier signature (FieldMDP)",
         ));
@@ -373,11 +374,11 @@ fn existing_field<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<read:
 fn fill_field<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
-    field: &read::Field<'a>,
+    field: &acroform::Field<'a>,
     appearance: Option<&appearance::Appearance>,
     sig_id: ObjId,
     lock: bool,
-) -> Result<Option<read::FieldLock>> {
+) -> Result<Option<acroform::FieldLock>> {
     let field_id = field
         .id
         .ok_or(Error::InvalidInput("the signature field is not an indirect object"))?;
@@ -386,7 +387,7 @@ fn fill_field<'a>(
     let lock = if lock {
         lock_field(doc, update, &mut dict)
     } else {
-        read::field_lock(doc, &field.dict)
+        acroform::field_lock(doc, &field.dict)
     };
     if let Some(look) = appearance {
         let mut looks = Looks {
@@ -456,15 +457,15 @@ fn lock_field<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
     field: &mut Dict<'a>,
-) -> Option<read::FieldLock> {
+) -> Option<acroform::FieldLock> {
     let current = field.get("Lock").cloned();
     let existing = current
         .as_ref()
         .and_then(|l| doc.resolve_dict(l).ok())
-        .filter(|l| read::lock_params(doc, l).is_some());
+        .filter(|l| acroform::lock_params(doc, l).is_some());
     let lock = match (current, existing) {
         (Some(Object::Reference(id)), Some(mut lock)) => {
-            if read::lock_permissions(doc, field) != Some(1) {
+            if acroform::lock_permissions(doc, field) != Some(1) {
                 lock.insert(key("P"), Object::Integer(1));
                 update.set(id, Object::Dictionary(lock.clone()));
             }
@@ -482,7 +483,7 @@ fn lock_field<'a>(
             lock
         }
     };
-    read::lock_params(doc, &lock)
+    acroform::lock_params(doc, &lock)
 }
 
 /// Appearances for the widgets of an existing field: one stream per size
@@ -538,7 +539,7 @@ fn widget_rotation<'a>(doc: &Document<'a>, widget: &Dict<'a>, widget_id: Option<
         .and_then(|mk| doc.deref(mk.get("R")?).ok()?.as_i64())
         .filter(|r| r % 90 == 0);
     if let Some(r) = mk_rotation {
-        return appearance::normalize_rotation(r);
+        return crate::appearance::normalize_rotation(r);
     }
     let page_ref = widget.get("P").and_then(Object::as_reference);
     let lists_widget = |page: &Page<'a>| {
@@ -888,7 +889,7 @@ fn signature_body(
     sub_filter: SubFilter,
     capacity: usize,
     time: std::time::SystemTime,
-    lock: Option<&read::FieldLock>,
+    lock: Option<&acroform::FieldLock>,
     root: ObjId,
 ) -> (Vec<u8>, usize, usize) {
     let is_timestamp = sub_filter == SubFilter::EtsiRfc3161;

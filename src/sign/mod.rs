@@ -39,15 +39,15 @@ pub mod pades;
 mod prepare;
 mod read;
 pub(crate) mod seed;
-mod truetype;
 
 use std::time::SystemTime;
 
+pub use crate::acroform::DocMdpPermissions;
+pub use crate::appearance::truetype::TrueTypeFont;
 pub use appearance::{Appearance, ImagePosition, JpegImage};
 pub use prepare::{PreparedSignature, prepare};
 pub use read::{Coverage, SignatureInfo};
 pub use seed::{CertSeedValue, LockDocument, SeedValue, SignaturePolicy, TimestampSeed};
-pub use truetype::TrueTypeFont;
 
 use crate::document::Document;
 use crate::error::{Error, Result};
@@ -176,45 +176,6 @@ impl SubFilter {
             SubFilter::AdbePkcs7Detached => "adbe.pkcs7.detached",
             SubFilter::EtsiCadesDetached => "ETSI.CAdES.detached",
             SubFilter::EtsiRfc3161 => "ETSI.RFC3161",
-        }
-    }
-}
-
-/// Changes allowed after a certification signature (DocMDP, ISO 32000-1
-/// 12.8.2.2). A certification signature must be the first signature.
-///
-/// Signing honours them (see [`Document::docmdp_permissions`]): with
-/// [`DocMdpPermissions::NoChanges`] no further signature can be added,
-/// only document timestamps and validation data (ISO 32000-2 Table 257:
-/// updates that only add a DSS or document timestamps are not changes).
-/// The other levels allow signing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DocMdpPermissions {
-    /// No changes at all (P = 1).
-    NoChanges,
-    /// Filling in forms, instantiating page templates and signing (P = 2).
-    FillFormsAndSign,
-    /// As above, plus annotations (P = 3).
-    FillFormsSignAndAnnotate,
-}
-
-impl DocMdpPermissions {
-    pub(crate) fn level(self) -> u8 {
-        match self {
-            DocMdpPermissions::NoChanges => 1,
-            DocMdpPermissions::FillFormsAndSign => 2,
-            DocMdpPermissions::FillFormsSignAndAnnotate => 3,
-        }
-    }
-
-    /// From a `/P` value: absent means 2 (the default); values other than
-    /// 1, 2 and 3 are invalid and read as the most restrictive, 1.
-    pub(crate) fn from_p(p: Option<i64>) -> Self {
-        match p {
-            None | Some(2) => DocMdpPermissions::FillFormsAndSign,
-            Some(3) => DocMdpPermissions::FillFormsSignAndAnnotate,
-            Some(_) => DocMdpPermissions::NoChanges,
         }
     }
 }
@@ -529,14 +490,14 @@ impl Document<'_> {
     ///
     /// Signing checks this: see [`DocMdpPermissions`].
     pub fn docmdp_permissions(&self) -> Result<Option<DocMdpPermissions>> {
-        read::docmdp_permissions(self)
+        crate::acroform::docmdp_permissions(self)
     }
 
     /// The seed value dictionary (`/SV`) of the signature field with this
     /// fully qualified name, or `None` if there is no such signature field
     /// or it has no seed value.
     pub fn seed_value(&self, field_name: &str) -> Result<Option<SeedValue>> {
-        Ok(read::find_field(self, field_name)?
+        Ok(crate::acroform::find_field(self, field_name)?
             .filter(|f| f.field_type.as_deref() == Some(&b"Sig"[..]))
             .and_then(|f| seed::of_field(self, &f.dict)))
     }

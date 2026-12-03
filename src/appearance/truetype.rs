@@ -1,5 +1,6 @@
-//! TrueType fonts for visible signature appearances: the tables needed to
-//! lay out text and embed the font, and subsetting.
+//! TrueType fonts for appearance streams (visible signatures, filled form
+//! fields): the tables needed to lay out text and embed the font, and
+//! subsetting.
 //!
 //! Written from the OpenType specification (tables `head`, `hhea`, `maxp`,
 //! `hmtx`, `loca`, `glyf`, `cmap`, `OS/2`, `post`, `name`). Only TrueType
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 
 /// A TrueType font (`.ttf`) for the text of a visible signature
-/// ([`Appearance::with_font`](super::Appearance::with_font)).
+/// (`sign::Appearance::with_font`).
 ///
 /// The font is embedded in the document, so the text looks the same in
 /// every viewer and the appearance can conform to PDF/A. Only the glyphs

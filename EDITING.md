@@ -48,18 +48,48 @@ Build output goes to `~/pdfrs-target-pdfrs-editing`, separate from the main chec
 
 ## Decisions
 
-_None yet._
+All settled with the maintainer on 2026-12-03.
+
+1. **Field types (first version):** text (single-line, multiline, comb; `/MaxLen` enforced: a longer value is `InvalidInput`, never cut), check box, radio button, combo box (also editable `/Edit`), list box (also multi-select `/MS`, with `/I` updated). Check boxes and radio buttons take one of the widget's existing on-state names (`/AP /N`); filling sets `/V` and `/AS`, no appearance is generated. Rich-text fields: a plain `/V` is written and a stale `/RV` removed; writing rich text is later.
+2. **Appearances:** by default every filled text/choice field gets a generated `/AP`; setting only `/NeedAppearances` is an opt-in (PDF 2.0 deprecates it, PDF/A forbids it). Font, in order: the `/DA` font from `/DR` when it is a simple font with usable widths and an encoding covering the text; else a caller-supplied `TrueTypeFont`; else an error. Standard 14 fonts only when `/DA` names one.
+3. **Signed and certified documents:** DocMDP P = 1 refuses filling, P = 2/3 allow it; fields locked by FieldMDP are refused. Checked with pyHanko's difference analysis on synthetic signed/certified forms. `/Perms /UR3` (usage rights) never refuses; its behaviour is recorded by a test.
+4. **Beyond filling:** reset in this branch; flattening, adding and removing fields later. XFA: dynamic XFA refused; hybrid (AcroForm + `/XFA`) refused by default, with an option that removes `/XFA`. JavaScript, calculation order (`/CO`) and `/AA` formatting are never executed: calculated fields are not recomputed and the caller passes the formatted value (documented).
+5. **API and module:** `src/form/`, Cargo feature `form`. Forms are a **separate strategy** (maintainer, 2026-12-03): nothing is read at parse time, other strategies (text extraction, search) never reach form code, and form functions read only the AcroForm objects they need. The `form` feature stays out of the default features: projects enable it explicitly. Reading is public on its own: `Document::form_fields()` returns each terminal field's fully qualified name, type, value, options, flags and widgets.
+6. **Owned object model:** a separate branch; filling uses `write::IncrementalUpdate` only.
+7. **Code shared with `sign/` (option "a"):** the text layout, Helvetica/WinAnsi tables, TrueType reader/subsetter and font embedding move out of `sign/` into a shared crate-internal module, and so does the general AcroForm field-tree walk (plus the DocMDP/FieldMDP reading both features need). `sign` keeps its public API (`sign::TrueTypeFont` re-exported) and its output stays byte-identical.
 
 ## Progress
 
-_Not started._
+- [x] **Step 1, shared code out of `sign/` (decision 7), 2026-12-03.** Moved without behaviour changes:
+  - `src/appearance/` (crate-internal, built with `sign` or `form`): `truetype.rs` (moved with `git mv`, only doc comments changed), `text.rs` (Glyph, Metrics, `fit_text`, `wrap`, Helvetica/WinAnsi table), `embed.rs` (`embed_font`, subset tag, ToUnicode), `mod.rs` (`normalize_rotation`). `fit_text` now takes the "does not fit" error as a parameter; signing passes the old message.
+  - `src/acroform.rs` (same gating): field-tree walk (`Field`, `find_field`, `field_names`, `signature_fields`), `DocMdpPermissions` + `docmdp_permissions`, FieldMDP (`is_locked`, `lock_params`, `field_lock`, `lock_permissions`).
+  - `sign/` keeps `Appearance`, `JpegImage`, `build`/`shape` and `Shared`, `SignatureInfo`/`Coverage`/`signatures`, `is_pdf_2`. Public API unchanged: `sign::TrueTypeFont` and `sign::DocMdpPermissions` are re-exports.
+  - Checks: clippy clean (all features, default, no default features); rustdoc clean; all tests pass (all features, corpus with private documents included). Order-insensitive text comparison of the old and new code: the only differences are the `too_long` parameter, re-exports, imports and test-module headers.
+  - Known: `--no-default-features --features form` has dead-code warnings until `src/form/` uses `acroform`/`appearance`; to be clean before merge (the sign-only lock helpers get `#[cfg(feature = "sign")]`).
+- [ ] Step 2: field reader (`Document::form_fields`).
+- [ ] Step 3: filling (values, `/AS`, `/MaxLen`, choice `/I`), MDP checks, incremental update.
+- [ ] Step 4: generated appearances (text, comb, multiline, choice).
+- [ ] Step 5: reset; XFA handling; pyHanko/pypdf/MuPDF/veraPDF checks; corpus survey.
 
 ## Shared files touched
 
 Every change outside this feature's own module(s), so the main session can merge predictably (`Cargo.toml`, `src/lib.rs`, `src/error.rs`, `tests/api.rs`, `tests/common/mod.rs`, anything in `sign/` or `write/`):
 
-_None yet._
+- `Cargo.toml`: new feature `form = []`, deliberately **not** in `default` (maintainer, 2026-12-03).
+- `src/lib.rs`: `mod acroform;` and `mod appearance;` under `#[cfg(any(feature = "sign", feature = "form"))]`.
+- `src/sign/mod.rs`: `mod truetype` removed; `DocMdpPermissions` definition moved to `src/acroform.rs` and re-exported; `docmdp_permissions` / `seed_value` call `acroform`.
+- `src/sign/appearance.rs`: layout, Helvetica table, font embedding and their tests moved to `src/appearance/`.
+- `src/sign/read.rs`: field walk and DocMDP/FieldMDP reading moved to `src/acroform.rs`.
+- `src/sign/prepare.rs`, `src/sign/seed.rs`: `read::` → `acroform::` for the moved items.
+- `src/sign/truetype.rs` → `src/appearance/truetype.rs`.
+- `THIRD_PARTY_NOTICES.md`: Helvetica widths now credited in `src/appearance/text.rs`.
 
 ## Proposed text for CLAUDE.md and README.md
 
 Written here when the work is ready to merge; the main session folds it in.
+
+- **CLAUDE.md, License:** "the Adobe Core 14 AFM widths in `font/standard.rs` and `appearance/text.rs`" (was `sign/appearance.rs`).
+- **CLAUDE.md, Architecture tree:** add
+  - `acroform.rs` (feature `sign` or `form`): AcroForm field-tree walk, DocMDP/FieldMDP reading, shared by signing and form filling;
+  - `appearance/` (feature `sign` or `form`): appearance-stream building blocks shared by signing and form filling: `text.rs` (Helvetica widths, word wrap, automatic size), `truetype.rs` (TrueTypeFont: own sfnt reader + subsetter, separate from the stable font/), `embed.rs` (Type0/CIDFontType2 embedding for PDF/A);
+  - in the `sign/` entry: `appearance.rs` keeps the visible-signature layout (caller's text + JPEG, rotation); `truetype.rs` is gone (moved); `read.rs` keeps `Document::signatures` and coverage.
