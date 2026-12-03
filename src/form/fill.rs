@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use super::appearance::{self, Job, Shown};
 use super::read;
-use super::{FieldFlags, FieldType, FieldValue};
+use super::{FieldFlags, FieldType, FieldValue, FormField};
 use crate::acroform::{self, DocMdpPermissions, Field};
 use crate::appearance::truetype::TrueTypeFont;
 use crate::document::Document;
@@ -69,6 +69,13 @@ pub struct FillOptions {
     /// Whether read-only fields ([`FieldFlags::READ_ONLY`]) may be filled.
     /// Default: `false`, they are refused ([`Error::FormField`]).
     pub fill_read_only: bool,
+    /// Whether to remove the XFA form (`/XFA`) of a hybrid form, so that
+    /// every viewer shows the filled AcroForm fields. Default: `false`, XFA
+    /// forms are refused ([`Error::Unsupported`]). Dynamic XFA forms (the
+    /// catalog's `/NeedsRendering` is true) are always refused, and so is the
+    /// removal in a certified document ([`Error::NotPermitted`]: it is not a
+    /// change a certification allows).
+    pub remove_xfa: bool,
 }
 
 impl FillOptions {
@@ -88,6 +95,13 @@ impl FillOptions {
     /// [`FillOptions::fill_read_only`]).
     pub fn with_fill_read_only(mut self, allow: bool) -> Self {
         self.fill_read_only = allow;
+        self
+    }
+
+    /// Sets whether the XFA form of a hybrid form is removed (see
+    /// [`FillOptions::remove_xfa`]).
+    pub fn with_remove_xfa(mut self, remove: bool) -> Self {
+        self.remove_xfa = remove;
         self
     }
 }
@@ -123,36 +137,154 @@ impl FillOptions {
 ///
 /// Refused documents: certified with no changes allowed (DocMDP P = 1,
 /// [`Error::NotPermitted`]), fields locked by a signature (FieldMDP,
-/// [`Error::NotPermitted`]), XFA forms ([`Error::Unsupported`]), and
-/// damaged documents that had to be repaired ([`Error::InvalidInput`]).
+/// [`Error::NotPermitted`]), XFA forms unless [`FillOptions::remove_xfa`]
+/// ([`Error::Unsupported`]), and damaged documents that had to be repaired
+/// ([`Error::InvalidInput`]).
 ///
 /// Values are written as given: the form's JavaScript (formatting,
 /// validation, calculated fields) is never run.
 pub fn fill(doc: &Document<'_>, values: &[(&str, FieldValue)], options: &FillOptions) -> Result<Vec<u8>> {
-    update(doc, values, options)?.write()
+    update(doc, values, options, false)?.write()
 }
 
 /// Like [`fill`], but returns only the new revision: the bytes to append to
 /// the original document.
 pub fn fill_appended(doc: &Document<'_>, values: &[(&str, FieldValue)], options: &FillOptions) -> Result<Vec<u8>> {
-    update(doc, values, options)?.write_appended()
+    update(doc, values, options, false)?.write_appended()
+}
+
+/// Resets form fields to their default values (`/DV`; without one a field
+/// is cleared, a check box or radio button turns off), like a viewer's
+/// reset-form action (ISO 32000-1 12.7.5.3). Returns the updated document,
+/// as [`fill`] does.
+///
+/// - `Some(names)`: exactly these fields, checked like [`fill`] (unknown
+///   names, push buttons, signature fields, read-only and locked fields are
+///   refused).
+/// - `None`: every field that [`fill`] could change and whose value is not
+///   already its default. Push buttons, signature fields, fields locked by a
+///   signature (FieldMDP) and, unless [`FillOptions::fill_read_only`],
+///   read-only fields are left as they are.
+///
+/// Radio buttons with [`FieldFlags::NO_TOGGLE_TO_OFF`] turn off when their
+/// default is off, as in a viewer. With nothing to reset the document is
+/// returned unchanged (no new revision).
+pub fn reset(doc: &Document<'_>, names: Option<&[&str]>, options: &FillOptions) -> Result<Vec<u8>> {
+    let values = reset_values(doc, names, options)?;
+    // Refused like `fill` (repaired documents), also with nothing to reset.
+    IncrementalUpdate::new(doc)?;
+    if values.is_empty() {
+        return Ok(doc.data().to_vec());
+    }
+    update(doc, &borrowed(&values), options, true)?.write()
+}
+
+/// Like [`reset`], but returns only the new revision (empty when there is
+/// nothing to reset).
+pub fn reset_appended(doc: &Document<'_>, names: Option<&[&str]>, options: &FillOptions) -> Result<Vec<u8>> {
+    let values = reset_values(doc, names, options)?;
+    // Refused like `fill` (repaired documents), also with nothing to reset.
+    IncrementalUpdate::new(doc)?;
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    update(doc, &borrowed(&values), options, true)?.write_appended()
+}
+
+fn borrowed(values: &[(String, FieldValue)]) -> Vec<(&str, FieldValue)> {
+    values.iter().map(|(n, v)| (n.as_str(), v.clone())).collect()
+}
+
+/// The value a reset gives `field`: its default, compared in a normal form
+/// (an empty text, no choices and `Off` are all "no value").
+fn default_of(field: &FormField) -> FieldValue {
+    normal(&field.default_value)
+}
+
+fn normal(value: &FieldValue) -> FieldValue {
+    match value {
+        FieldValue::Text(t) if t.is_empty() => FieldValue::None,
+        FieldValue::Choices(c) if c.is_empty() => FieldValue::None,
+        FieldValue::State(s) if s == "Off" => FieldValue::None,
+        FieldValue::Signed => FieldValue::None,
+        v => v.clone(),
+    }
+}
+
+/// The fields to reset and their default values.
+fn reset_values(
+    doc: &Document<'_>,
+    names: Option<&[&str]>,
+    options: &FillOptions,
+) -> Result<Vec<(String, FieldValue)>> {
+    let fields = doc.form_fields()?;
+    if let Some(names) = names {
+        // Unknown names get a placeholder: `update` reports them.
+        return Ok(names
+            .iter()
+            .map(|n| {
+                let value = fields
+                    .iter()
+                    .find(|f| f.name == *n)
+                    .map_or(FieldValue::None, default_of);
+                ((*n).to_owned(), value)
+            })
+            .collect());
+    }
+    let mut seen = HashSet::new();
+    let mut values = Vec::new();
+    for field in &fields {
+        let default = default_of(field);
+        let skip = matches!(field.field_type, FieldType::PushButton | FieldType::Signature)
+            || (field.flags.contains(FieldFlags::READ_ONLY) && !options.fill_read_only)
+            || normal(&field.value) == default
+            || seen.contains(&field.name);
+        if skip || acroform::is_locked(doc, &field.name)? {
+            continue;
+        }
+        seen.insert(field.name.clone());
+        values.push((field.name.clone(), default));
+    }
+    Ok(values)
 }
 
 fn update<'d, 'a>(
     doc: &'d Document<'a>,
     values: &[(&str, FieldValue)],
     options: &FillOptions,
+    resetting: bool,
 ) -> Result<IncrementalUpdate<'d, 'a>> {
     let catalog = doc.catalog()?;
     let acroform_obj = catalog.get("AcroForm").cloned();
     let acroform = acroform_obj.as_ref().and_then(|a| doc.resolve_dict(a).ok());
-    if acroform.as_ref().is_some_and(|a| a.contains_key("XFA")) {
-        return Err(Error::Unsupported("XFA forms (the AcroForm has /XFA)"));
-    }
-    if acroform::docmdp_permissions(doc)? == Some(DocMdpPermissions::NoChanges) {
+    let permissions = acroform::docmdp_permissions(doc)?;
+    if permissions == Some(DocMdpPermissions::NoChanges) {
         return Err(Error::NotPermitted(
             "the certification signature allows no changes (DocMDP P = 1)",
         ));
+    }
+    // The AcroForm as this update leaves it, written once if it changes.
+    let mut form = acroform.clone();
+    let mut form_changed = false;
+    if let Some(f) = form.as_mut().filter(|f| f.contains_key("XFA")) {
+        let needs_rendering = catalog.get("NeedsRendering").and_then(|v| doc.deref(v).ok()?.as_bool());
+        if needs_rendering == Some(true) {
+            return Err(Error::Unsupported(
+                "dynamic XFA forms (the catalog's /NeedsRendering is true)",
+            ));
+        }
+        if !options.remove_xfa {
+            return Err(Error::Unsupported(
+                "XFA forms (the AcroForm has /XFA): set FillOptions::remove_xfa to fill the AcroForm fields",
+            ));
+        }
+        if permissions.is_some() {
+            return Err(Error::NotPermitted(
+                "removing the XFA form of a certified document is not an allowed change",
+            ));
+        }
+        f.remove("XFA");
+        form_changed = true;
     }
     let mut update = IncrementalUpdate::new(doc)?;
     let fields = acroform::fields(doc)?;
@@ -173,7 +305,7 @@ fn update<'d, 'a>(
         if acroform::is_locked(doc, name)? {
             return Err(Error::NotPermitted("a field is locked by a signature (FieldMDP)"));
         }
-        jobs.extend(fill_field(doc, &mut update, field, value, options, &err)?);
+        jobs.extend(fill_field(doc, &mut update, field, value, options, resetting, &err)?);
     }
     if !jobs.is_empty() {
         match options.appearances {
@@ -181,9 +313,19 @@ fn update<'d, 'a>(
                 appearance::generate(doc, &mut update, acroform.as_ref(), jobs, options.font.as_ref())?;
             }
             AppearanceMode::NeedAppearances => {
-                set_need_appearances(doc, &mut update, &catalog, acroform_obj, acroform)?;
+                let f = form
+                    .as_mut()
+                    .ok_or(Error::InvalidInput("the document has no AcroForm"))?;
+                let set = f.get("NeedAppearances").and_then(|v| doc.deref(v).ok()?.as_bool());
+                if set != Some(true) {
+                    f.insert(key("NeedAppearances"), Object::Boolean(true));
+                    form_changed = true;
+                }
             }
         }
+    }
+    if let (true, Some(form)) = (form_changed, form) {
+        write_acroform(doc, &mut update, &catalog, acroform_obj, form)?;
     }
     Ok(update)
 }
@@ -196,6 +338,7 @@ fn fill_field<'f, 'a>(
     field: &'f Field<'a>,
     value: &FieldValue,
     options: &FillOptions,
+    resetting: bool,
     err: &dyn Fn(&'static str) -> Error,
 ) -> Result<Option<Job<'f, 'a>>> {
     let flags = read::flags(doc, field);
@@ -212,7 +355,7 @@ fn fill_field<'f, 'a>(
     let shown = match field_type {
         FieldType::Text => Some(set_text(doc, field, &mut dict, flags, value, err)?),
         FieldType::CheckBox | FieldType::RadioButton => {
-            set_state(doc, update, field, &mut dict, field_type, flags, value, err)?;
+            set_state(doc, update, field, &mut dict, field_type, flags, value, resetting, err)?;
             None
         }
         FieldType::ComboBox | FieldType::ListBox => {
@@ -358,6 +501,7 @@ fn set_state<'a>(
     field_type: FieldType,
     flags: FieldFlags,
     value: &FieldValue,
+    resetting: bool,
     err: &dyn Fn(&'static str) -> Error,
 ) -> Result<()> {
     let requested = match value {
@@ -385,7 +529,8 @@ fn set_state<'a>(
         )
     };
     let radio = field_type == FieldType::RadioButton;
-    if target.is_none() && radio && flags.contains(FieldFlags::NO_TOGGLE_TO_OFF) {
+    // A reset turns them off like a viewer's reset-form action does.
+    if target.is_none() && radio && flags.contains(FieldFlags::NO_TOGGLE_TO_OFF) && !resetting {
         return Err(err("radio buttons with NoToggleToOff cannot be turned off"));
     }
     let off = b"Off".to_vec();
@@ -468,21 +613,15 @@ pub(super) fn update_widgets<'a>(
     }
 }
 
-/// Sets the AcroForm's `/NeedAppearances` (unless already set): rewrites
-/// the AcroForm, or the catalog when the AcroForm is a direct object.
-fn set_need_appearances<'a>(
+/// Writes the changed AcroForm: the AcroForm object, or the catalog when
+/// the AcroForm is a direct object.
+fn write_acroform<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
     catalog: &Dict<'a>,
     acroform_obj: Option<Object<'a>>,
-    acroform: Option<Dict<'a>>,
+    form: Dict<'a>,
 ) -> Result<()> {
-    let mut form = acroform.ok_or(Error::InvalidInput("the document has no AcroForm"))?;
-    let set = form.get("NeedAppearances").and_then(|v| doc.deref(v).ok()?.as_bool());
-    if set == Some(true) {
-        return Ok(());
-    }
-    form.insert(key("NeedAppearances"), Object::Boolean(true));
     match acroform_obj {
         Some(Object::Reference(id)) => update.set(id, Object::Dictionary(form)),
         _ => {

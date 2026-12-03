@@ -136,6 +136,8 @@ enum FieldFont<'a> {
         name: Vec<u8>,
         widths: Widths,
         metrics: Metrics,
+        /// Whether the font program is in the document (PDF/A requires it).
+        embedded: bool,
     },
     /// The caller's TrueType font, embedded once for all fields.
     Embedded,
@@ -190,6 +192,7 @@ fn standard_font<'a>(name: &[u8], resource_name: &[u8]) -> Option<FieldFont<'a>>
         name: resource_name.to_vec(),
         widths,
         metrics,
+        embedded: false,
     })
 }
 
@@ -244,6 +247,7 @@ fn field_font<'a>(doc: &Document<'a>, dr_fonts: Option<&Dict<'a>>, font_name: &[
                 missing: metric("MissingWidth").unwrap_or(0.0),
             },
             metrics,
+            embedded,
         });
     }
     if embedded {
@@ -529,7 +533,10 @@ pub(super) fn generate<'a>(
             .font
             .as_ref()
             .and_then(|n| field_font(doc, dr_fonts.as_ref(), n))
-            .filter(|f| f.covers(&text));
+            .filter(|f| f.covers(&text))
+            // With a caller font, nothing is drawn with a font that is not
+            // embedded (PDF/A, ISO 19005-2 6.2.11.4.1).
+            .filter(|f| caller_font.is_none() || matches!(f, FieldFont::WinAnsi { embedded: true, .. }));
         let font = match (own, caller_font) {
             (Some(font), _) => font,
             (None, Some(_)) => {

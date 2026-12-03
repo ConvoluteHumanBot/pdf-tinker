@@ -1299,13 +1299,25 @@ fn write_samples_for_external_validation() {
 /// an sRGB output intent with the ICC profile `icc`, a trailer `/ID`, and a
 /// page drawing a coloured rectangle (no text, so no fonts).
 fn pdfa_document(icc: &[u8]) -> Vec<u8> {
+    pdfa_with(icc, |_, _| (String::new(), String::new()))
+}
+
+/// [`pdfa_document`] with entries added to the page and to the catalog:
+/// `extra(builder, page)` returns both.
+fn pdfa_with(icc: &[u8], extra: impl FnOnce(&mut PdfBuilder, u32) -> (String, String)) -> Vec<u8> {
     let mut b = PdfBuilder::new();
     let catalog = b.reserve();
     let tree = b.reserve();
     let content = b.add_stream("", b"0.2 0.4 0.8 rg 72 600 468 120 re f");
-    let page = b.add(&format!(
-        "<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents {content} 0 R >>"
-    ));
+    let page = b.reserve();
+    let (page_extra, catalog_extra) = extra(&mut b, page);
+    b.set(
+        page,
+        &format!(
+            "<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents {content} 0 R \
+             {page_extra} >>"
+        ),
+    );
     let profile = b.add_stream("/N 3", icc);
     let xmp = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
                <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
@@ -1319,13 +1331,164 @@ fn pdfa_document(icc: &[u8]) -> Vec<u8> {
         &format!(
             "<< /Type /Catalog /Pages {tree} 0 R /Metadata {metadata} 0 R /OutputIntents [<< /Type /OutputIntent \
              /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /Info (sRGB IEC61966-2.1) \
-             /DestOutputProfile {profile} 0 R >>] >>"
+             /DestOutputProfile {profile} 0 R >>] {catalog_extra} >>"
         ),
     );
     b.set(tree, &format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
     b.root(catalog);
     b.trailer_extra("/ID [<00112233445566778899AABBCCDDEEFF> <00112233445566778899AABBCCDDEEFF>]");
     b.build()
+}
+
+/// A PDF/A-2b form: a text field, a multiline field, a comb field, a combo
+/// box and a check box, each widget printable (`/F 4`) with an appearance,
+/// as PDF/A requires. Combo items use only the test font's letters.
+#[cfg(feature = "form")]
+fn pdfa_form(icc: &[u8]) -> Vec<u8> {
+    pdfa_with(icc, |b, page| {
+        let empty = b.add_stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", b"");
+        let check = b.add_stream("/Type /XObject /Subtype /Form /BBox [0 0 12 12]", b"0 g 2 2 8 8 re f");
+        let widget = |b: &mut PdfBuilder, entries: &str| {
+            b.add(&format!(
+                "<< /Type /Annot /Subtype /Widget /F 4 /P {page} 0 R /AP << /N {empty} 0 R >> \
+                 /DA (/Helv 0 Tf 0 g) {entries} >>"
+            ))
+        };
+        let fields = [
+            widget(b, "/FT /Tx /T (name) /Rect [72 520 372 540] /MK << /BC [0 0 0] >>"),
+            widget(b, "/FT /Tx /T (notes) /Ff 4096 /Rect [72 420 372 500]"),
+            widget(b, "/FT /Tx /T (pin) /Ff 16777216 /MaxLen 4 /Rect [72 380 172 400]"),
+            widget(
+                b,
+                "/FT /Ch /T (choice) /Ff 131072 /Opt [(AB) (BA)] /Rect [72 340 172 360]",
+            ),
+            b.add(&format!(
+                "<< /Type /Annot /Subtype /Widget /F 4 /P {page} 0 R /FT /Btn /T (agree) /AS /Off \
+                 /Rect [72 300 84 312] /AP << /N << /Yes {check} 0 R /Off {empty} 0 R >> >> >>"
+            )),
+        ]
+        .map(|n| format!("{n} 0 R"))
+        .join(" ");
+        (
+            format!("/Annots [{fields}]"),
+            format!("/AcroForm << /Fields [{fields}] /DA (/Helv 0 Tf 0 g) >>"),
+        )
+    })
+}
+
+/// With `PDFRS_PADES_OUT=<dir>`, writes filled and signed forms to
+/// `<dir>/forms` for external checks:
+///
+/// - pyHanko (trust `<dir>/root.pem`): `certified_filled.pdf` (certified
+///   P = 2, then filled with generated appearances), `certified_filled_approved.pdf`
+///   (then an approval signature), `certified_reset.pdf` (certified, then
+///   reset), `approved_filled.pdf` (an approval signature, then filled).
+///   `certified_filled_plain.pdf` and `certified_filled_plain_reset.pdf`
+///   leave out the radio button and the multi-select list box. Expected:
+///   every signature intact, valid and trusted; the plain samples rated as
+///   form filling. pyHanko's default policy rejects the others: it does not
+///   enumerate widgets without `/T`, so a radio button widget's `/AS`
+///   change is unexplained, and it does not count `/I` (which ISO 32000-1
+///   Table 231 requires for a multi-select value) as a value key.
+/// - veraPDF (`--flavour 2b`, with `PDFRS_PDFA_ICC`): `pdfa_form.pdf` (the
+///   base), `pdfa_filled_test_font.pdf`, `pdfa_certified_filled.pdf` and,
+///   with `PDFRS_PDFA_FONT=<.ttf>`, `pdfa_filled_real_font.pdf` conform;
+///   `pdfa_filled_helvetica.pdf` fails only 6.2.11.4.1 (font not embedded).
+#[cfg(feature = "form")]
+#[test]
+fn write_form_samples_for_external_validation() {
+    use pdfrs::form::{self, FieldValue, FillOptions};
+    let Some(dir) = std::env::var_os("PDFRS_PADES_OUT") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir).join("forms");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pki = Pki::new();
+    let (key, chain) = pki.p256_signer(2, 10, "CN=Alice,O=pdfrs");
+    let signer = CmsSigner::new(key, chain).unwrap();
+    let text = |s: &str| FieldValue::Text(s.to_owned());
+    let generate = FillOptions::default();
+    let values = [
+        ("Name", text("Grace Hopper")),
+        ("address.street", text("1 Main Street\nApartment 2")),
+        ("address.city", text("Z\u{fc}rich")),
+        ("agree", FieldValue::State("Off".into())),
+        ("color", FieldValue::State("Red".into())),
+        ("country", FieldValue::Choices(vec!["FR".into()])),
+        ("langs", FieldValue::Choices(vec!["it".into(), "de".into()])),
+        ("notes", text("Filled by pdfrs")),
+    ];
+    let pdf = sample_form_with(false, false);
+    let certify = options().with_certification(DocMdpPermissions::FillFormsAndSign);
+    let certified = pades::sign(&Document::parse(&pdf).unwrap(), &certify, &signer).unwrap();
+    let certified_doc = Document::parse(&certified).unwrap();
+    let filled = form::fill(&certified_doc, &values, &generate).unwrap();
+    std::fs::write(dir.join("certified_filled.pdf"), &filled).unwrap();
+    let approval = options().with_field_name("Approval");
+    let approved = pades::sign(&Document::parse(&filled).unwrap(), &approval, &signer).unwrap();
+    std::fs::write(dir.join("certified_filled_approved.pdf"), approved).unwrap();
+    let reset = form::reset(&certified_doc, None, &generate).unwrap();
+    std::fs::write(dir.join("certified_reset.pdf"), reset).unwrap();
+    // Without the radio button and the multi-select list box (see the doc
+    // comment): what pyHanko's default policy accepts.
+    let plain: Vec<_> = values
+        .iter()
+        .filter(|(n, _)| !matches!(*n, "color" | "langs"))
+        .cloned()
+        .collect();
+    let filled = form::fill(&certified_doc, &plain, &generate).unwrap();
+    std::fs::write(dir.join("certified_filled_plain.pdf"), &filled).unwrap();
+    let names: Vec<&str> = plain.iter().map(|(n, _)| *n).collect();
+    let reset = form::reset(&Document::parse(&filled).unwrap(), Some(&names), &generate).unwrap();
+    std::fs::write(dir.join("certified_filled_plain_reset.pdf"), reset).unwrap();
+    let approved = pades::sign(&Document::parse(&pdf).unwrap(), &options(), &signer).unwrap();
+    let approved_filled = form::fill(&Document::parse(&approved).unwrap(), &values, &generate).unwrap();
+    std::fs::write(dir.join("approved_filled.pdf"), approved_filled).unwrap();
+
+    let Some(icc) = std::env::var_os("PDFRS_PDFA_ICC") else {
+        return;
+    };
+    let base = pdfa_form(&std::fs::read(icc).unwrap());
+    std::fs::write(dir.join("pdfa_form.pdf"), &base).unwrap();
+    let doc = Document::parse(&base).unwrap();
+    let test_font = pdfrs::form::TrueTypeFont::from_bytes(test_font(0)).unwrap();
+    let with_test_font = FillOptions::default().with_font(test_font);
+    let pdfa_values = |name: &str, notes: &str| {
+        [
+            ("name", text(name)),
+            ("notes", text(notes)),
+            ("pin", text("ABBA")),
+            ("choice", FieldValue::Choices(vec!["BA".into()])),
+            ("agree", FieldValue::State("Yes".into())),
+        ]
+    };
+    let filled = form::fill(
+        &doc,
+        &pdfa_values("AB \u{C4}", "AB BA\n\u{3A9} \u{C4}"),
+        &with_test_font,
+    )
+    .unwrap();
+    std::fs::write(dir.join("pdfa_filled_test_font.pdf"), filled).unwrap();
+    let certified = pades::sign(&doc, &certify, &signer).unwrap();
+    let filled = form::fill(
+        &Document::parse(&certified).unwrap(),
+        &pdfa_values("AB \u{C4}", "\u{3A9}"),
+        &with_test_font,
+    )
+    .unwrap();
+    std::fs::write(dir.join("pdfa_certified_filled.pdf"), filled).unwrap();
+    let helvetica = form::fill(&doc, &pdfa_values("AB", "BA"), &generate).unwrap();
+    std::fs::write(dir.join("pdfa_filled_helvetica.pdf"), helvetica).unwrap();
+    if let Some(path) = std::env::var_os("PDFRS_PDFA_FONT") {
+        let font = pdfrs::form::TrueTypeFont::from_file(path).unwrap();
+        let mut values = pdfa_values(
+            "Niccol\u{f2} \u{141}ukasz",
+            "\u{391}\u{3bb}\u{3ad}\u{3be}\u{3b1}\u{3bd}\u{3b4}\u{3c1}\u{3bf}\u{3c2}\n\u{410}\u{43b}\u{435}\u{43a}\u{441}\u{430}\u{43d}\u{434}\u{440}",
+        );
+        values[2].1 = text("2026");
+        let filled = form::fill(&doc, &values, &FillOptions::default().with_font(font)).unwrap();
+        std::fs::write(dir.join("pdfa_filled_real_font.pdf"), filled).unwrap();
+    }
 }
 
 // ------------------------------------------------------------- PKCS#11
