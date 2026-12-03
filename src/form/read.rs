@@ -57,13 +57,13 @@ pub(crate) fn form_fields(doc: &Document<'_>) -> Result<Vec<FormField>> {
     Ok(out)
 }
 
-fn flags<'a>(doc: &Document<'a>, field: &Field<'a>) -> FieldFlags {
+pub(super) fn flags<'a>(doc: &Document<'a>, field: &Field<'a>) -> FieldFlags {
     let bits = field.get("Ff").and_then(|f| doc.deref(f).ok()?.as_i64()).unwrap_or(0);
     // Only the low 32 bits are defined (ISO 32000-1 12.7.3.1).
     FieldFlags((bits & 0xFFFF_FFFF) as u32)
 }
 
-fn field_type(ft: Option<&[u8]>, flags: FieldFlags) -> Option<FieldType> {
+pub(super) fn field_type(ft: Option<&[u8]>, flags: FieldFlags) -> Option<FieldType> {
     Some(match ft? {
         b"Tx" => FieldType::Text,
         b"Btn" if flags.contains(FieldFlags::PUSHBUTTON) => FieldType::PushButton,
@@ -129,7 +129,7 @@ fn string<'a>(doc: &Document<'a>, v: Option<&Object<'a>>) -> Option<String> {
 
 /// `/Opt` (not inheritable): items that are a text string, or an array of
 /// export value and text.
-fn options<'a>(doc: &Document<'a>, field: &Dict<'a>) -> Vec<ChoiceOption> {
+pub(super) fn options<'a>(doc: &Document<'a>, field: &Dict<'a>) -> Vec<ChoiceOption> {
     let Some(Ok(Object::Array(items))) = field.get("Opt").map(|o| doc.deref(o)) else {
         return Vec::new();
     };
@@ -154,7 +154,7 @@ fn options<'a>(doc: &Document<'a>, field: &Dict<'a>) -> Vec<ChoiceOption> {
 
 /// The field's widget dictionaries: its kids without `/T`, or the field
 /// itself when it has none (field and widget merged).
-fn widgets<'a>(doc: &Document<'a>, field: &Field<'a>) -> Vec<(Option<ObjId>, Dict<'a>)> {
+pub(super) fn widgets<'a>(doc: &Document<'a>, field: &Field<'a>) -> Vec<(Option<ObjId>, Dict<'a>)> {
     if field.widget_kids.is_empty() {
         return vec![(field.id, field.dict.clone())];
     }
@@ -190,6 +190,11 @@ fn widget<'a>(
 /// The name of a button widget's on state: the first key of `/AP /N` (or
 /// else `/AP /D`) other than `Off`.
 fn on_state<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option<String> {
+    on_state_name(doc, widget).map(|name| String::from_utf8_lossy(&name).into_owned())
+}
+
+/// [`on_state`] as the name's bytes, to write it back exactly.
+pub(super) fn on_state_name<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option<Vec<u8>> {
     let ap = doc.resolve_dict(widget.get("AP")?).ok()?;
     ["N", "D"].into_iter().find_map(|key| {
         let states = doc.resolve_dict(ap.get(key)?).ok()?;
@@ -197,7 +202,7 @@ fn on_state<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option<String> {
             .iter()
             .map(|(name, _)| name.as_bytes())
             .find(|name| *name != b"Off")
-            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .map(<[u8]>::to_vec)
     })
 }
 

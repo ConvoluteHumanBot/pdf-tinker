@@ -1,10 +1,6 @@
 //! The AcroForm field tree and the restrictions signatures put on changing
 //! it (DocMDP, FieldMDP), shared by signing and form filling.
 
-// Until form filling (EDITING.md, steps 3-4) uses the MDP checks, a
-// form-only build leaves them unused.
-#![cfg_attr(not(feature = "sign"), allow(dead_code))]
-
 use std::collections::HashSet;
 
 use crate::document::Document;
@@ -138,18 +134,21 @@ fn locks<'a>(doc: &Document<'a>, lock: &Dict<'a>, name: &str) -> bool {
 /// The `/Lock` dictionary of a signature field, made self-contained: its
 /// `/Action` and `/Fields` (indirect values resolved), to be copied into the
 /// FieldMDP transform parameters of the signature that fills the field.
+#[cfg(feature = "sign")]
 pub(crate) fn field_lock<'a>(doc: &Document<'a>, field: &Dict<'a>) -> Option<FieldLock> {
     let lock = field.get("Lock").and_then(|l| doc.resolve_dict(l).ok())?;
     lock_params(doc, &lock)
 }
 
 /// The `/P` of a field's lock dictionary (PDF 2.0), if any.
+#[cfg(feature = "sign")]
 pub(crate) fn lock_permissions<'a>(doc: &Document<'a>, field: &Dict<'a>) -> Option<i64> {
     let lock = field.get("Lock").and_then(|l| doc.resolve_dict(l).ok())?;
     integer(doc, &lock, "P")
 }
 
 /// See [`field_lock`]; from the lock dictionary itself.
+#[cfg(feature = "sign")]
 pub(crate) fn lock_params<'a>(doc: &Document<'a>, lock: &Dict<'a>) -> Option<FieldLock> {
     let action = lock
         .get_name("Action")
@@ -170,6 +169,7 @@ pub(crate) fn lock_params<'a>(doc: &Document<'a>, lock: &Dict<'a>) -> Option<Fie
 }
 
 /// See [`field_lock`].
+#[cfg(feature = "sign")]
 #[derive(Debug, Clone)]
 pub(crate) struct FieldLock {
     /// `All`, `Include` or `Exclude`.
@@ -228,6 +228,7 @@ pub(crate) struct Field<'a> {
 
 impl<'a> Field<'a> {
     /// `true` if the field holds a value (for a signature field: it is signed).
+    #[cfg(feature = "sign")]
     pub(crate) fn has_value(&self, doc: &Document<'a>) -> bool {
         self.dict
             .get("V")
@@ -243,6 +244,7 @@ impl<'a> Field<'a> {
 }
 
 /// All fully qualified field names (any type), used to keep new names unique.
+#[cfg(feature = "sign")]
 pub(crate) fn field_names(doc: &Document<'_>) -> Result<Vec<String>> {
     let mut names = Vec::new();
     walk_fields(doc, &mut |field| names.push(field.name))?;
@@ -250,6 +252,7 @@ pub(crate) fn field_names(doc: &Document<'_>) -> Result<Vec<String>> {
 }
 
 /// The first terminal field with this fully qualified name.
+#[cfg(feature = "sign")]
 pub(crate) fn find_field<'a>(doc: &Document<'a>, name: &str) -> Result<Option<Field<'a>>> {
     let mut found = None;
     walk_fields(doc, &mut |field| {

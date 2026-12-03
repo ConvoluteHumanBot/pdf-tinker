@@ -71,7 +71,14 @@ All settled with the maintainer on 2026-12-03.
   - Tests: `tests/forms.rs` (`sample_form` in `tests/common/mod.rs`, classic and compressed: every type, inheritance, widgets without `/P`, stream value, unknown/missing types, a self-referencing kid; signed vs unsigned signature field; UTF-16 and `#xx` names; values never reach text extraction); robustness seed + `form_fields` on every mutation; `tests/api.rs::form_reading_api`.
   - **Corpus (14 private PDFs) against pypdf `get_fields`, counts only:** 145 terminal fields in 10 documents (Text 112, CheckBox 18, RadioButton 6, Signature 6, PushButton 2, ComboBox 1); same field names in every document (0 only-pdfrs, 0 only-pypdf); values equal on all 137 comparable fields (signature and push buttons excluded). No XFA, no `/NeedAppearances`, no comb or rich-text fields; 4 multiline text fields; 8 fields with several widgets; 5 signed signatures, no `/Perms`. Re-run: `corpus_form_fields_read` with `PDFRS_FORMS_OUT=<dir>`, then compare the TSVs with a local script; never print them.
   - Dead code: the walk's form-only parts are `allow(dead_code)` without `form`; `acroform.rs` and `appearance/` are `allow(dead_code)` without `sign` until steps 3–4 use them (remove then). Clippy clean in all five combinations (all, default, none, `form` only, `sign` only).
-- [ ] Step 3: filling (values, `/AS`, `/MaxLen`, choice `/I`), MDP checks, incremental update.
+- [x] **Step 3, filling, 2026-12-03.** `form::fill` / `form::fill_appended(doc, &[(name, FieldValue)], &FillOptions)` write one incremental update (`src/form/fill.rs`).
+  - **Per type:** text (`/MaxLen` in characters; line breaks only with Multiline; stale `/RV` removed); check box and radio button (on-state name, `/Opt` export value mapped by widget position, or `Off`; widgets' `/AS` follow, only the first matching radio without RadiosInUnison; NoToggleToOff refuses `Off`; state names written back as their original bytes); combo and list box (export value or displayed text; Edit combos take any text; several values only with MultiSelect, then `/I` = sorted indices, otherwise a stale `/I` is removed). `FieldValue::None` clears (an inherited `/V` is overridden with an empty value instead of removed). Push buttons and signature fields refused.
+  - **Refused:** DocMDP P = 1 and FieldMDP-locked fields (`NotPermitted`), `/XFA` (`Unsupported`, until step 5's option), repaired documents, unknown names, duplicates, wrong value kinds, direct field dictionaries (`Error::FormField { field, reason }`, new variant). Read-only fields **can** be filled (my reading: the flag restricts users, not programs; to confirm with the maintainer).
+  - **Revision contents:** the filled fields; widgets only when their `/AS` changes (or the `/Kids` array holding direct ones); with `NeedAppearances`, the AcroForm (or the catalog when the AcroForm is direct), only if not already set.
+  - **Appearances:** `AppearanceMode::Generate` (default) is `Unsupported` for text/choice fields until step 4; buttons need none. `AppearanceMode::NeedAppearances` works.
+  - **Tests:** `tests/form_filling.rs` (13 + env-gated `write_samples`): every type, constraints, clearing, export values by position, revision contents, certified P = 2 (signature coverage stays the original revision) and P = 1, FieldMDP include lists (descendants), XFA, appended-only output; robustness fills on every mutation (output must parse without repair). **Corpus:** all 130 text fields and check boxes of the private documents filled; each result keeps the original bytes, needs no repair, reads back the new values and extracts identical text; none refused.
+  - **External read-back** (`write_samples` with `PDFRS_FORMS_OUT`): pypdf and PyMuPDF read every filled value, no repair. PyMuPDF shows multi-select list values (arrays) as empty, also on the unfilled original: its limitation.
+  - `acroform.rs`: the module-wide `allow(dead_code)` is gone; the seven signing-only helpers are `#[cfg(feature = "sign")]`. `appearance/` keeps its allowance until step 4.
 - [ ] Step 4: generated appearances (text, comb, multiline, choice).
 - [ ] Step 5: reset; XFA handling; pyHanko/pypdf/MuPDF/veraPDF checks.
 
@@ -91,11 +98,17 @@ Every change outside this feature's own module(s), so the main session can merge
 - `src/lib.rs`: `pub mod form;` under `#[cfg(feature = "form")]`.
 - `tests/common/mod.rs`: `sample_form(compressed)`.
 - `tests/api.rs`: `form_reading_api` (cfg `form`).
-- `tests/robustness.rs`: `sample_form` seed; `form_fields` in `exercise` (cfg `form`).
+- `tests/robustness.rs`: `sample_form` seed; `form_fields` and `form::fill` (output must parse without repair) in `exercise` (cfg `form`).
+- `src/error.rs`: new variant `Error::FormField { field: String, reason: &'static str }` (additive; `Error` is `#[non_exhaustive]`).
+- `Cargo.toml`: `[[test]] form_filling` (required features `form`, `sign`, `text`).
+- `tests/api.rs`: `form_filling_api` (cfg `form`).
+- `src/acroform.rs`: signing-only helpers gated with `#[cfg(feature = "sign")]` (no behaviour change).
 
 ## Proposed text for CLAUDE.md and README.md
 
 Written here when the work is ready to merge; the main session folds it in.
+
+Already folded into `main` (commit 5d8ad41, 2026-12-03): the License path and the `acroform.rs` / `appearance/` / `sign/` Architecture entries below. Still pending: `form/`, the README text and the Parallel-work rule.
 
 - **CLAUDE.md, License:** "the Adobe Core 14 AFM widths in `font/standard.rs` and `appearance/text.rs`" (was `sign/appearance.rs`).
 - **CLAUDE.md, Architecture tree:** add
@@ -103,5 +116,5 @@ Written here when the work is ready to merge; the main session folds it in.
   - `appearance/` (feature `sign` or `form`): appearance-stream building blocks shared by signing and form filling: `text.rs` (Helvetica widths, word wrap, automatic size), `truetype.rs` (TrueTypeFont: own sfnt reader + subsetter, separate from the stable font/), `embed.rs` (Type0/CIDFontType2 embedding for PDF/A);
   - `form/` (feature `form`, not default): `mod.rs` public types (`FormField`, `FieldType`, `FieldValue`, `FieldFlags`, `ChoiceOption`, `FieldWidget`) and `Document::form_fields`; `read.rs` reading (inherited attributes, lenient values, widget pages);
   - in the `sign/` entry (unchanged wording otherwise): `appearance.rs` keeps the visible-signature layout (caller's text + JPEG, rotation); `truetype.rs` is gone (moved); `read.rs` keeps `Document::signatures` and coverage.
-- **README, features:** "Form fields (feature `form`, opt-in): `Document::form_fields` lists every field with its name, type, value, default, options, flags and widgets. Values are read as stored: form JavaScript is never run. Filling: in progress."
+- **README, features:** "Form fields (feature `form`, opt-in): `Document::form_fields` lists every field with its name, type, value, default, options, flags and widgets. Values are read as stored: form JavaScript is never run. Filling: `form::fill` writes the values as an incremental update (signatures that allow form filling stay valid); text and choice fields currently need `AppearanceMode::NeedAppearances`."
 - **CLAUDE.md, Parallel work:** "A feature branch opens a pull request to `main` only when it refactors or touches shared files, so the other branches get synced; work confined to its own module stays on the branch until then." (maintainer, 2026-12-03)

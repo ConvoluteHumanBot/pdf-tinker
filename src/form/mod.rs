@@ -1,4 +1,5 @@
-//! Interactive forms (AcroForm): reading fields.
+//! Interactive forms (AcroForm): reading fields ([`Document::form_fields`])
+//! and filling them ([`fill`]).
 //!
 //! A separate strategy, like text extraction and signing: parsing a
 //! [`Document`] never reads the form, and the functions here read only the
@@ -9,7 +10,10 @@
 //! JavaScript: calculated fields (`/CO`) are not recomputed and formatting
 //! actions (`/AA`) are not applied. XFA form data is not read.
 
+mod fill;
 mod read;
+
+pub use fill::{AppearanceMode, FillOptions, fill, fill_appended};
 
 use crate::document::Document;
 use crate::error::Result;

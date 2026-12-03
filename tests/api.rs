@@ -358,6 +358,26 @@ fn form_reading_api() {
     assert!(FieldFlags::default().contains(FieldFlags::default()));
 }
 
+#[cfg(feature = "form")]
+#[test]
+fn form_filling_api() {
+    use pdfrs::form::{self, AppearanceMode, FieldValue, FillOptions};
+    let options = FillOptions::default().with_appearances(AppearanceMode::NeedAppearances);
+    let _: AppearanceMode = options.appearances;
+    let _ = [AppearanceMode::Generate, AppearanceMode::NeedAppearances];
+    let _ = |doc: &Document<'_>, values: &[(&str, FieldValue)]| -> pdfrs::Result<Vec<u8>> {
+        form::fill(doc, values, &options)
+    };
+    let _ = |doc: &Document<'_>, values: &[(&str, FieldValue)], o: &FillOptions| -> pdfrs::Result<Vec<u8>> {
+        form::fill_appended(doc, values, o)
+    };
+    let e = Error::FormField {
+        field: "a.b".into(),
+        reason: "no field with this name",
+    };
+    assert_eq!(e.to_string(), "form field \"a.b\": no field with this name");
+}
+
 #[cfg(feature = "pades")]
 #[test]
 fn trust_validation_api() {

@@ -77,6 +77,14 @@ pub enum Error {
     /// The font chosen for a signature appearance has no glyph for this
     /// character.
     MissingGlyph(char),
+    /// A value cannot be put in this form field (unknown name, wrong kind of
+    /// value, longer than `/MaxLen`, not one of the options...).
+    FormField {
+        /// Fully qualified name of the field.
+        field: String,
+        /// What is wrong.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for Error {
@@ -106,6 +114,7 @@ impl fmt::Display for Error {
             Error::Crypto(what) => write!(f, "cryptographic error: {what}"),
             Error::Io(what) => write!(f, "I/O error: {what}"),
             Error::MissingGlyph(c) => write!(f, "the font has no glyph for {c:?} (U+{:04X})", u32::from(*c)),
+            Error::FormField { field, reason } => write!(f, "form field {field:?}: {reason}"),
         }
     }
 }
