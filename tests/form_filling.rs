@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use pdfrs::form::{self, AppearanceMode, FieldValue, FillOptions, FormField};
+use pdfrs::form::{self, AppearanceMode, FieldValue, FillOptions, FlattenOptions, FormField};
 use pdfrs::sign::{DocMdpPermissions, SignOptions};
 use pdfrs::{Document, Error};
 
@@ -307,7 +307,7 @@ fn pdfa_documents_need_embedded_fonts() {
     // Standard Helvetica is not embedded: refused, not written.
     assert_eq!(
         reason(fill(&pdf, &[("name", text("AB"))], &FillOptions::default())),
-        "PDF/A needs embedded fonts and the field's font is not: set FillOptions::font"
+        "PDF/A needs embedded fonts and the field's font is not: set a font (with_font)"
     );
     // With a caller font: embedded.
     let font = form::TrueTypeFont::from_bytes(test_font(0)).unwrap();
@@ -335,6 +335,52 @@ fn pdfa_documents_need_embedded_fonts() {
     let out = fill(&not_pdfa, &[("name", text("AB"))], &FillOptions::default()).unwrap();
     let (content, _) = appearance_of(&out, b"name");
     assert!(content.contains("/Helv "), "{content}");
+}
+
+#[test]
+fn pdfua_documents_need_embedded_fonts() {
+    // PDF/UA (ISO 14289-1 7.21.4.1) requires embedded fonts like PDF/A.
+    let mut b = text_document(&[""]);
+    let metadata = pdfua_metadata(&mut b);
+    let name = b.add("<< /FT /Tx /T (name) /TU (Name) /F 4 /Rect [100 700 300 720] /DA (/Helv 0 Tf 0 g) >>");
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /Metadata {metadata} 0 R /AcroForm << /Fields [{name} 0 R] >> >>"),
+    );
+    let pdf = b.build();
+    assert_eq!(
+        reason(fill(&pdf, &[("name", text("AB"))], &FillOptions::default())),
+        "PDF/UA needs embedded fonts and the field's font is not: set a font (with_font)"
+    );
+    let font = form::TrueTypeFont::from_bytes(test_font(0)).unwrap();
+    let out = fill(
+        &pdf,
+        &[("name", text("AB"))],
+        &FillOptions::default().with_font(font.clone()),
+    )
+    .unwrap();
+    let (content, _) = appearance_of(&out, b"name");
+    assert!(content.contains("/PdfrsF0 "), "{content}");
+    // PDF/UA does not forbid /NeedAppearances (PDF/A does).
+    assert!(fill(&pdf, &[("name", text("AB"))], &viewer()).is_ok());
+    // Flattening generates stale appearances with the same rule.
+    let filled = fill(&pdf, &[("name", text("AB"))], &viewer()).unwrap();
+    let err = form::flatten(
+        &Document::parse(&filled).unwrap(),
+        &["name"],
+        &FlattenOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::FormField { reason, .. } if reason.contains("PDF/UA")),
+        "{err:?}"
+    );
+    form::flatten(
+        &Document::parse(&filled).unwrap(),
+        &["name"],
+        &FlattenOptions::default().with_font(font),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -368,7 +414,7 @@ fn caller_font_for_text_the_field_font_cannot_draw() {
     // Ω is not in WinAnsiEncoding: Helvetica cannot draw it.
     assert_eq!(
         reason(fill(&pdf, &[("Name", text("AB Ω"))], &FillOptions::default())),
-        "the field's font cannot draw this text: set FillOptions::font"
+        "the field's font cannot draw this text: set a font (with_font)"
     );
     let font = form::TrueTypeFont::from_bytes(test_font(0)).unwrap();
     let options = FillOptions::default().with_font(font.clone());

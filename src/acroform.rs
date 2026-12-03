@@ -204,7 +204,7 @@ pub(crate) fn docmdp_permissions(doc: &Document<'_>) -> Result<Option<DocMdpPerm
 /// Field attributes a terminal field inherits from its ancestors when it
 /// does not set them itself (ISO 32000-1 Tables 220, 222 and 229, and
 /// `/RV`, Table 222).
-const INHERITABLE: [&str; 8] = ["FT", "Ff", "V", "DV", "DA", "Q", "MaxLen", "RV"];
+pub(crate) const INHERITABLE: [&str; 8] = ["FT", "Ff", "V", "DV", "DA", "Q", "MaxLen", "RV"];
 
 /// A terminal field.
 pub(crate) struct Field<'a> {

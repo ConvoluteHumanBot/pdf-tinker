@@ -273,6 +273,19 @@ pub struct SignOptions {
     /// it contradicts a *required* `/LockDocument`. Document timestamps
     /// cannot lock.
     pub lock_document: Option<bool>,
+    /// The name of a new field shown to users (`/TU`), also read by screen
+    /// readers. Default: none. PDF/UA requires one on fields that are
+    /// visible, so in a document that declares PDF/UA (`pdfuaid:part` in
+    /// its XMP metadata) a new field with a [`SignOptions::rect`] (or
+    /// [`SignOptions::additional_widgets`]) without a tooltip is an
+    /// [`Error::InvalidInput`]. Not allowed with
+    /// [`SignOptions::create_field`] `false`: the existing field is the form
+    /// author's.
+    ///
+    /// In a tagged document, the visible widgets of a new field also join the
+    /// logical structure: each gets a `/Form` structure element, and its page
+    /// the structure tab order (`/Tabs /S`) unless it has one.
+    pub tooltip: Option<String>,
 }
 
 impl Default for SignOptions {
@@ -293,6 +306,7 @@ impl Default for SignOptions {
             certification: None,
             additional_widgets: Vec::new(),
             lock_document: None,
+            tooltip: None,
         }
     }
 }
@@ -324,6 +338,12 @@ impl SignOptions {
     /// Sets [`SignOptions::field_name`].
     pub fn with_field_name(mut self, name: impl Into<String>) -> Self {
         self.field_name = Some(name.into());
+        self
+    }
+
+    /// Sets [`SignOptions::tooltip`].
+    pub fn with_tooltip(mut self, tooltip: impl Into<String>) -> Self {
+        self.tooltip = Some(tooltip.into());
         self
     }
 

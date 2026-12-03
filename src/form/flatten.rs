@@ -16,7 +16,7 @@ use super::read;
 use super::structure::{Marking, Role, Structure};
 use super::{FieldFlags, FieldType, FieldValue};
 use crate::acroform::{self, Field};
-use crate::appearance::pdfa::pdfa_part;
+use crate::appearance::pdfa::embedded_fonts_required;
 use crate::appearance::truetype::TrueTypeFont;
 use crate::document::Document;
 use crate::error::{Error, Result};
@@ -456,8 +456,8 @@ fn regenerate<'a>(
     if jobs.is_empty() {
         return Ok(generated);
     }
-    let pdfa = pdfa_part(doc).is_some();
-    for (job, streams) in appearance::generate_streams(doc, update, acroform, jobs, options.font.as_ref(), pdfa)? {
+    let required = embedded_fonts_required(doc);
+    for (job, streams) in appearance::generate_streams(doc, update, acroform, jobs, options.font.as_ref(), required)? {
         for ((id, _), stream) in read::widgets(doc, job.field).into_iter().zip(streams) {
             if let (Some(id), Some(stream)) = (id, stream) {
                 generated.insert(id, stream);

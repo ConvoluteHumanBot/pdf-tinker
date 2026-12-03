@@ -613,6 +613,34 @@ pub fn pdfa_metadata(b: &mut PdfBuilder) -> u32 {
                </rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
     b.add_stream("/Type /Metadata /Subtype /XML", xmp.as_bytes())
 }
+
+/// Adds XMP metadata declaring PDF/UA-1 and returns its object number, like
+/// [`pdfa_metadata`]: enough for pdfrs to apply PDF/UA's rules.
+pub fn pdfua_metadata(b: &mut PdfBuilder) -> u32 {
+    b.add_stream("/Type /Metadata /Subtype /XML", PDFUA_XMP.as_bytes())
+}
+
+/// An XMP packet declaring PDF/UA-1 (`pdfuaid:part` 1) and a title.
+pub const PDFUA_XMP: &str = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+     <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+     <rdf:Description rdf:about=\"\" xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\"><pdfuaid:part>1</pdfuaid:part>\
+     </rdf:Description><rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+     <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Form</rdf:li></rdf:Alt></dc:title></rdf:Description>\
+     </rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+
+/// [`tagged_form`] declaring PDF/UA-1 in its XMP metadata, with a `/Lang`
+/// (an appended revision: metadata object 50 and a new catalog).
+pub fn pdfua_tagged_form() -> Vec<u8> {
+    let xmp = PDFUA_XMP.as_bytes();
+    let mut metadata = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n", xmp.len()).into_bytes();
+    metadata.extend_from_slice(xmp);
+    metadata.extend_from_slice(b"\nendstream");
+    let catalog = b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 7 0 R /MarkInfo << /Marked true >> \
+        /AcroForm << /Fields [10 0 R 12 0 R 14 0 R] >> /Metadata 50 0 R /Lang (en-US) \
+        /ViewerPreferences << /DisplayDocTitle true >> >>";
+    append_update(&tagged_form(true), &[(1, catalog.to_vec()), (50, metadata)], 1)
+}
+
 /// Single-page document with Helvetica as `/F1`.
 pub fn single_page(content: &str) -> Vec<u8> {
     text_document(&[content]).build()

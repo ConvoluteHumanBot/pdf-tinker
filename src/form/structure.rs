@@ -10,20 +10,19 @@
 //! and 14.8.5.6), and the page's parent-tree array maps the new MCID to
 //! it. Removing a widget (or flattening one that draws nothing) drops the
 //! reference, and an element left empty leaves its parent. Drawings of
-//! widgets without a structure element are marked as artifacts.
-
-use std::collections::{BTreeMap, HashMap, HashSet};
+//! widgets without a structure element are marked as artifacts. Loading,
+//! new widgets and writing are in `crate::tagged`, shared with signing.
 
 use super::fill::key;
 use crate::content::operations;
 use crate::document::Document;
 use crate::object::{Dict, Name, ObjId, Object};
 use crate::page::Page;
-use crate::write::{IncrementalUpdate, name};
+use crate::write::name;
 
-/// Maximum depth of the parent tree, and of empty elements detached in a
-/// row.
-const MAX_DEPTH: usize = 32;
+use crate::tagged::MAX_DEPTH;
+pub(super) use crate::tagged::Structure;
+
 /// Largest MCID given to a flattened widget (bounds the parent-tree array).
 const MAX_MCID: i64 = 1 << 20;
 
@@ -65,67 +64,12 @@ impl Marking {
     }
 }
 
-/// The structure tree as the update changes it.
-pub(super) struct Structure<'a> {
-    root_id: ObjId,
-    root: Dict<'a>,
-    root_changed: bool,
-    /// The parent tree, read whole; written back as one flat node if it
-    /// changes.
-    tree: BTreeMap<i64, Object<'a>>,
-    tree_changed: bool,
-    /// Changed structure elements.
-    elements: HashMap<ObjId, Dict<'a>>,
-    /// Changed indirect parent-tree arrays (the MCIDs of a page).
-    arrays: HashMap<ObjId, Vec<Object<'a>>>,
-    /// The next MCID of each page, by its `/StructParents` key.
-    next_mcid: HashMap<i64, i64>,
-    /// The next free parent-tree key.
-    next_key: i64,
-}
-
 impl<'a> Structure<'a> {
-    /// The document's structure tree, if it has one (an indirect
-    /// `/StructTreeRoot`).
-    pub(super) fn load(doc: &Document<'a>) -> Option<Self> {
-        let catalog = doc.catalog().ok()?;
-        let root_id = catalog.get("StructTreeRoot")?.as_reference()?;
-        let root = doc.resolve_dict(&Object::Reference(root_id)).ok()?;
-        let mut tree = BTreeMap::new();
-        if let Some(node) = root.get("ParentTree") {
-            read_tree(doc, node, &mut tree, 0, &mut HashSet::new());
-        }
-        let declared = root
-            .get("ParentTreeNextKey")
-            .and_then(|k| doc.deref(k).ok()?.as_i64())
-            .unwrap_or(0);
-        let next_key = tree.keys().next_back().map_or(0, |k| k.saturating_add(1)).max(declared);
-        Some(Structure {
-            root_id,
-            root,
-            root_changed: false,
-            tree,
-            tree_changed: false,
-            elements: HashMap::new(),
-            arrays: HashMap::new(),
-            next_mcid: HashMap::new(),
-            next_key,
-        })
-    }
-
     /// The widget's parent-tree key and structure element, if it has one.
     fn element_of(&self, doc: &Document<'a>, widget: &Dict<'a>) -> Option<(i64, ObjId)> {
         let key = widget.get("StructParent").and_then(|k| doc.deref(k).ok()?.as_i64())?;
         let element = self.tree.get(&key)?.as_reference()?;
         Some((key, element))
-    }
-
-    /// A structure element as the update leaves it so far.
-    fn element(&self, doc: &Document<'a>, id: ObjId) -> Option<Dict<'a>> {
-        match self.elements.get(&id) {
-            Some(element) => Some(element.clone()),
-            None => doc.resolve_dict(&Object::Reference(id)).ok(),
-        }
     }
 
     /// Records that the widget is drawn into `page` (whose dictionary, as
@@ -296,71 +240,10 @@ impl<'a> Structure<'a> {
         }
         true
     }
-
-    /// Writes what changed: elements, parent-tree arrays, the parent tree
-    /// (as one flat `/Nums` node in place of its root) and the root.
-    pub(super) fn write(mut self, update: &mut IncrementalUpdate<'_, 'a>) {
-        for (id, element) in self.elements {
-            update.set(id, Object::Dictionary(element));
-        }
-        for (id, items) in self.arrays {
-            update.set(id, Object::Array(items));
-        }
-        if self.tree_changed {
-            let nums = self
-                .tree
-                .into_iter()
-                .flat_map(|(k, v)| [Object::Integer(k), v])
-                .collect();
-            let mut node = Dict::new();
-            node.insert(key_name("Nums"), Object::Array(nums));
-            match self.root.get("ParentTree") {
-                Some(Object::Reference(id)) => update.set(*id, Object::Dictionary(node)),
-                _ => {
-                    self.root.insert(key_name("ParentTree"), Object::Dictionary(node));
-                    self.root_changed = true;
-                }
-            }
-        }
-        if self.root_changed {
-            update.set(self.root_id, Object::Dictionary(self.root));
-        }
-    }
 }
 
 fn key_name(k: &str) -> Name<'static> {
     key(k)
-}
-
-/// Reads a number tree (`/Nums` leaves under `/Kids`) into `out`.
-fn read_tree<'a>(
-    doc: &Document<'a>,
-    node: &Object<'a>,
-    out: &mut BTreeMap<i64, Object<'a>>,
-    depth: usize,
-    visited: &mut HashSet<ObjId>,
-) {
-    if depth > MAX_DEPTH {
-        return;
-    }
-    if let Some(id) = node.as_reference() {
-        if !visited.insert(id) {
-            return;
-        }
-    }
-    let Ok(dict) = doc.resolve_dict(node) else { return };
-    if let Some(Ok(Object::Array(nums))) = dict.get("Nums").map(|n| doc.deref(n)) {
-        for pair in nums.chunks_exact(2) {
-            if let Some(k) = doc.deref(&pair[0]).ok().and_then(|k| k.as_i64()) {
-                out.entry(k).or_insert_with(|| pair[1].clone());
-            }
-        }
-    }
-    if let Some(Ok(Object::Array(kids))) = dict.get("Kids").map(|k| doc.deref(k)) {
-        for kid in &kids {
-            read_tree(doc, kid, out, depth + 1, visited);
-        }
-    }
 }
 
 /// Whether `/K` item `item` is an object reference to `widget`.

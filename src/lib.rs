@@ -63,6 +63,10 @@ mod page;
 mod parser;
 #[cfg(feature = "sign")]
 pub mod sign;
+// Widgets in the logical structure of tagged PDFs, shared by form editing
+// and signing.
+#[cfg(any(feature = "sign", feature = "form"))]
+mod tagged;
 #[cfg(feature = "text")]
 pub mod text;
 pub mod write;

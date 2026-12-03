@@ -666,7 +666,34 @@ fn pdfa_documents_need_an_embedded_appearance_font() {
     }
     // Without the declaration, Helvetica as before.
     let plain = pdfa(false);
-    sign::sign(&Document::parse(&plain).unwrap(), &visible(helvetica), &fake_signature).unwrap();
+    sign::sign(
+        &Document::parse(&plain).unwrap(),
+        &visible(helvetica.clone()),
+        &fake_signature,
+    )
+    .unwrap();
+
+    // PDF/UA requires embedded fonts too (ISO 14289-1 7.21.4.1).
+    let mut b = text_document(&["BT /F1 12 Tf 72 720 Td (Contract text) Tj ET"]);
+    let metadata = pdfua_metadata(&mut b);
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /Metadata {metadata} 0 R >>"),
+    );
+    let pdfua = b.build();
+    let doc = Document::parse(&pdfua).unwrap();
+    // (Visible fields need a tooltip there.)
+    let visible = |look| visible(look).with_tooltip("Signature");
+    let err = sign::sign(&doc, &visible(helvetica.clone()), &fake_signature).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput(m) if m.starts_with("PDF/UA needs embedded fonts")),
+        "{err:?}"
+    );
+    let font = sign::TrueTypeFont::from_bytes(test_font(0)).unwrap();
+    let embedded = sign::Appearance::default().with_font(font).with_text("AB");
+    for opts in [visible(embedded), options().with_appearance(helvetica)] {
+        sign::sign(&doc, &opts, &fake_signature).unwrap();
+    }
 }
 fn existing(name: &str) -> SignOptions {
     options().with_create_field(false).with_field_name(name)
@@ -1336,4 +1363,136 @@ fn truetype_fonts_from_files() {
         sign::TrueTypeFont::from_bytes(test_font(0x0002)).unwrap_err(),
         Error::NotPermitted(_)
     ));
+}
+
+/// The `/Form` structure element of a widget, through its `/StructParent`
+/// and the parent tree (flat `/Nums`, as pdfrs writes it).
+fn form_element<'a>(doc: &Document<'a>, widget: &pdfrs::Dict<'a>) -> pdfrs::Dict<'a> {
+    let key = widget.get_i64("StructParent").expect("widget has /StructParent");
+    let root = doc
+        .resolve_dict(doc.catalog().unwrap().get("StructTreeRoot").unwrap())
+        .unwrap();
+    let tree = doc.resolve_dict(root.get("ParentTree").unwrap()).unwrap();
+    let Ok(Object::Array(nums)) = doc.deref(tree.get("Nums").unwrap()) else {
+        panic!("flat parent tree")
+    };
+    let at = nums
+        .chunks_exact(2)
+        .find(|p| p[0].as_i64() == Some(key))
+        .map(|p| p[1].clone())
+        .expect("parent tree maps the key");
+    let element = doc.resolve_dict(&at).unwrap();
+    assert_eq!(element.get_name("S"), Some(&b"Form"[..]));
+    let objr = doc.resolve_dict(element.get("K").unwrap()).unwrap();
+    assert_eq!(objr.get_name("Type"), Some(&b"OBJR"[..]));
+    element
+}
+
+/// The widgets on page 0 after the fixture's three.
+fn new_widgets<'a>(doc: &Document<'a>) -> Vec<pdfrs::Dict<'a>> {
+    let page = doc.page(0).unwrap();
+    let Ok(Object::Array(annots)) = doc.deref(page.dict().get("Annots").unwrap()) else {
+        panic!()
+    };
+    annots[3..].iter().map(|a| doc.resolve_dict(a).unwrap()).collect()
+}
+
+#[test]
+fn tagged_documents_get_structure_for_visible_signatures() {
+    let pdf = tagged_form(true);
+    let visible = options()
+        .with_rect(Rect::new(300.0, 100.0, 450.0, 140.0))
+        .with_tooltip("Approval");
+    let signed = sign_pdf(&pdf, &visible);
+    let doc = Document::parse(&signed).unwrap();
+    let widgets = new_widgets(&doc);
+    assert_eq!(widgets.len(), 1);
+    assert_eq!(widgets[0].get("TU").and_then(Object::as_string), Some(&b"Approval"[..]));
+    let element = form_element(&doc, &widgets[0]);
+    // Under the document element (object 8), as its last kid.
+    assert_eq!(
+        element.get("P").and_then(Object::as_reference),
+        Some(pdfrs::ObjId::new(8, 0))
+    );
+    assert_eq!(doc.page(0).unwrap().dict().get_name("Tabs"), Some(&b"S"[..]));
+    assert_eq!(extract(&signed), extract(&pdf));
+
+    // Several widgets: each visible one gets its element.
+    let many = visible
+        .clone()
+        .with_additional_widget(0, Rect::new(300.0, 200.0, 450.0, 240.0));
+    let signed = sign_pdf(&pdf, &many);
+    let doc = Document::parse(&signed).unwrap();
+    let widgets = new_widgets(&doc);
+    assert_eq!(widgets.len(), 2);
+    let keys: Vec<i64> = widgets
+        .iter()
+        .map(|w| {
+            form_element(&doc, w);
+            w.get_i64("StructParent").unwrap()
+        })
+        .collect();
+    assert_ne!(keys[0], keys[1]);
+
+    // Invisible signatures and document timestamps leave the structure and
+    // the page as they were.
+    for opts in [options(), options().with_sub_filter(SubFilter::EtsiRfc3161)] {
+        let signed = sign_pdf(&pdf, &opts);
+        let doc = Document::parse(&signed).unwrap();
+        assert!(new_widgets(&doc)[0].get("StructParent").is_none());
+        assert!(doc.page(0).unwrap().dict().get("Tabs").is_none());
+        let revision = &signed[pdf.len()..];
+        // The structure tree root (object 7) is not rewritten.
+        assert!(find_bytes(revision, b"\n7 0 obj").is_none());
+        assert!(find_bytes(revision, b"/StructElem").is_none());
+    }
+
+    // Untagged documents: no structure, no /Tabs.
+    let plain = text_document(&["BT /F1 12 Tf 72 720 Td (Contract text) Tj ET"]).build();
+    let signed = sign_pdf(&plain, &visible);
+    let doc = Document::parse(&signed).unwrap();
+    assert!(doc.page(0).unwrap().dict().get("Tabs").is_none());
+    assert!(find_bytes(&signed[plain.len()..], b"/StructParent").is_none());
+
+    // The tooltip is only for new fields.
+    let pdf = document_with_empty_signature_fields(&[("Signature1", [0.0; 4], "")], false);
+    let existing = options()
+        .with_create_field(false)
+        .with_field_name("Signature1")
+        .with_tooltip("x");
+    let err = sign::sign(&Document::parse(&pdf).unwrap(), &existing, &fake_signature).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput(m) if m.contains("tooltip")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn pdfua_documents_need_a_tooltip_on_visible_signatures() {
+    let pdf = pdfua_tagged_form();
+    let doc = Document::parse(&pdf).unwrap();
+    let font = sign::TrueTypeFont::from_bytes(test_font(0)).unwrap();
+    let look = sign::Appearance::default().with_font(font).with_text("AB");
+    let rect = Rect::new(300.0, 100.0, 450.0, 140.0);
+    let visible = options().with_rect(rect).with_appearance(look);
+    for opts in [
+        visible.clone(),
+        visible.clone().with_tooltip("  "),
+        options().with_additional_widget(0, rect),
+    ] {
+        let err = sign::sign(&doc, &opts, &fake_signature).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(m) if m.contains("tooltip")),
+            "{err:?}"
+        );
+    }
+    let signed = sign::sign(&doc, &visible.with_tooltip("Approval"), &fake_signature).unwrap();
+    form_element(
+        &Document::parse(&signed).unwrap(),
+        &new_widgets(&Document::parse(&signed).unwrap())[0],
+    );
+    // Invisible signatures and document timestamps need none.
+    for opts in [options(), options().with_sub_filter(SubFilter::EtsiRfc3161)] {
+        sign::sign(&doc, &opts, &fake_signature).unwrap();
+    }
 }
