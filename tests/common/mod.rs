@@ -418,6 +418,100 @@ pub fn document_with_empty_signature_fields_and(
     if compressed { b.build_compressed() } else { b.build() }
 }
 
+/// Two-page document with an AcroForm holding one field of every type,
+/// inherited attributes, widgets with and without `/P`, a text value in a
+/// stream, fields of unknown or missing type, and a field listing itself as
+/// a kid. `tests/forms.rs` documents the expected reading.
+pub fn sample_form(compressed: bool) -> Vec<u8> {
+    let mut b = text_document(&[
+        "BT /F1 12 Tf 72 740 Td (Application form) Tj ET",
+        "BT /F1 12 Tf 72 740 Td (Page two) Tj ET",
+    ]);
+    let (page1, page2) = (5, 7); // catalog, tree, font, content, page, content, page
+    let ap = b.add_stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"");
+    let name = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (Name) /TU (Full name) /V (Ada Lovelace) \
+         /DV () /MaxLen 20 /Rect [100 700 300 720] /P {page1} 0 R >>"
+    ));
+    let address = b.reserve();
+    let street = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /T (street) /Parent {address} 0 R /Rect [100 650 300 670] \
+         /P {page1} 0 R >>"
+    ));
+    let city = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /T (city) /Parent {address} 0 R /Ff 0 /V (Torino) \
+         /Rect [100 620 300 640] /P {page1} 0 R >>"
+    ));
+    b.set(
+        address,
+        &format!("<< /FT /Tx /T (address) /Ff 4096 /V (Via Roma 1) /Kids [{street} 0 R {city} 0 R] >>"),
+    );
+    // No /P: found through page 2's /Annots.
+    let agree = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /V /Yes /AS /Yes /Rect [100 700 112 712] \
+         /AP << /N << /Yes {ap} 0 R /Off {ap} 0 R >> >> >>"
+    ));
+    let color = b.reserve();
+    let red = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /Parent {color} 0 R /AS /Off /Rect [100 580 112 592] \
+         /P {page1} 0 R /AP << /N << /Off {ap} 0 R /Red {ap} 0 R >> >> >>"
+    ));
+    let blue = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /Parent {color} 0 R /AS /Blue /Rect [120 580 132 592] \
+         /P {page1} 0 R /AP << /N << /Blue {ap} 0 R /Off {ap} 0 R >> /D << /Blue {ap} 0 R >> >> >>"
+    ));
+    b.set(
+        color,
+        &format!("<< /FT /Btn /T (color) /Ff 49152 /V /Blue /Kids [{red} 0 R {blue} 0 R] >>"),
+    );
+    let country = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Ch /T (country) /Ff 393216 \
+         /Opt [[(IT) (Italia)] (FR)] /V (IT) /DV (FR) /Rect [100 540 300 560] /P {page1} 0 R >>"
+    ));
+    let langs = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Ch /T (langs) /Ff 2097152 /Opt [(en) (it) (de)] \
+         /V [(en) (de)] /Rect [100 480 300 530] /P {page1} 0 R >>"
+    ));
+    let submit = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (submit) /Ff 65536 /V /Ignored \
+         /Rect [100 440 160 460] /P {page1} 0 R >>"
+    ));
+    let sig = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Rect [0 0 0 0] /P {page1} 0 R >>"
+    ));
+    let notes_value = b.add_flate_stream("", b"Line 1\nLine 2");
+    let notes = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (notes) /V {notes_value} 0 R \
+         /Rect [100 300 300 400] /P {page2} 0 R >>"
+    ));
+    let bogus = b.add("<< /FT /Xx /T (bogus) >>");
+    let untyped = b.add("<< /T (untyped) /V (x) >>");
+    let looped = b.reserve();
+    b.set(looped, &format!("<< /FT /Tx /T (loop) /Kids [{looped} 0 R] >>"));
+
+    let on_page1 = [name, street, city, red, blue, country, langs, submit, sig].map(|n| format!("{n} 0 R"));
+    let fields = [
+        address, name, agree, color, country, langs, submit, sig, notes, bogus, untyped, looped,
+    ]
+    .map(|n| format!("{n} 0 R"));
+    let page = |content: u32, annots: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> \
+             /Contents {content} 0 R /Annots [{annots}] >>"
+        )
+    };
+    b.set(page1, &page(4, &on_page1.join(" ")));
+    b.set(page2, &page(6, &format!("{agree} 0 R {notes} 0 R")));
+    b.set(
+        1,
+        &format!(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{}] /DA (/Helv 0 Tf 0 g) >> >>",
+            fields.join(" ")
+        ),
+    );
+    if compressed { b.build_compressed() } else { b.build() }
+}
+
 /// Single-page document with Helvetica as `/F1`.
 pub fn single_page(content: &str) -> Vec<u8> {
     text_document(&[content]).build()

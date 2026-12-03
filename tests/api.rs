@@ -297,6 +297,93 @@ fn seed_value_api() {
     let _: pdfrs::Result<()> = Fixed.check_seed_value(&seed);
 }
 
+#[cfg(feature = "form")]
+#[test]
+fn form_reading_api() {
+    use pdfrs::form::{ChoiceOption, FieldFlags, FieldType, FieldValue, FieldWidget, FormField};
+    assert_send_sync::<FormField>();
+    let _ = |doc: &Document<'_>| -> pdfrs::Result<Vec<FormField>> { doc.form_fields() };
+    let read = |f: &FormField| {
+        let _: (&String, &Option<String>, FieldType, FieldFlags) = (&f.name, &f.alternate_name, f.field_type, f.flags);
+        let _: (&FieldValue, &FieldValue, &Vec<ChoiceOption>, Option<u32>) =
+            (&f.value, &f.default_value, &f.options, f.max_len);
+        let _: &Vec<FieldWidget> = &f.widgets;
+    };
+    let _ = read;
+    fn widget(w: &FieldWidget) -> (Option<usize>, Option<Rect>, Option<&str>, Option<&str>) {
+        (w.page, w.rect, w.on_state.as_deref(), w.state.as_deref())
+    }
+    fn option(o: &ChoiceOption) -> (&str, &str) {
+        (&o.export, &o.display)
+    }
+    let _ = (widget, option);
+    let _ = [
+        FieldType::Text,
+        FieldType::CheckBox,
+        FieldType::RadioButton,
+        FieldType::PushButton,
+        FieldType::ComboBox,
+        FieldType::ListBox,
+        FieldType::Signature,
+    ];
+    let value = |v: FieldValue| match v {
+        FieldValue::None | FieldValue::Signed => 0,
+        FieldValue::Text(s) | FieldValue::State(s) => s.len(),
+        FieldValue::Choices(c) => c.len(),
+        _ => 0,
+    };
+    let _ = value;
+    let flags = [
+        FieldFlags::READ_ONLY,
+        FieldFlags::REQUIRED,
+        FieldFlags::NO_EXPORT,
+        FieldFlags::MULTILINE,
+        FieldFlags::PASSWORD,
+        FieldFlags::NO_TOGGLE_TO_OFF,
+        FieldFlags::RADIO,
+        FieldFlags::PUSHBUTTON,
+        FieldFlags::COMBO,
+        FieldFlags::EDIT,
+        FieldFlags::SORT,
+        FieldFlags::FILE_SELECT,
+        FieldFlags::MULTI_SELECT,
+        FieldFlags::DO_NOT_SPELL_CHECK,
+        FieldFlags::DO_NOT_SCROLL,
+        FieldFlags::COMB,
+        FieldFlags::RICH_TEXT,
+        FieldFlags::RADIOS_IN_UNISON,
+        FieldFlags::COMMIT_ON_SEL_CHANGE,
+    ];
+    let _: u32 = flags[0].bits();
+    assert!(FieldFlags::default().contains(FieldFlags::default()));
+}
+
+#[cfg(feature = "form")]
+#[test]
+fn form_filling_api() {
+    use pdfrs::form::{self, AppearanceMode, FieldValue, FillOptions};
+    let options = FillOptions::default().with_appearances(AppearanceMode::NeedAppearances);
+    let _: AppearanceMode = options.appearances;
+    let _: Option<form::TrueTypeFont> = options.font.clone();
+    let _: bool = options.fill_read_only;
+    let _ = FillOptions::default().with_fill_read_only(true);
+    let _ = |bytes: Vec<u8>| -> pdfrs::Result<FillOptions> {
+        Ok(FillOptions::default().with_font(form::TrueTypeFont::from_bytes(bytes)?))
+    };
+    let _ = [AppearanceMode::Generate, AppearanceMode::NeedAppearances];
+    let _ = |doc: &Document<'_>, values: &[(&str, FieldValue)]| -> pdfrs::Result<Vec<u8>> {
+        form::fill(doc, values, &options)
+    };
+    let _ = |doc: &Document<'_>, values: &[(&str, FieldValue)], o: &FillOptions| -> pdfrs::Result<Vec<u8>> {
+        form::fill_appended(doc, values, o)
+    };
+    let e = Error::FormField {
+        field: "a.b".into(),
+        reason: "no field with this name",
+    };
+    assert_eq!(e.to_string(), "form field \"a.b\": no field with this name");
+}
+
 #[cfg(feature = "pades")]
 #[test]
 fn trust_validation_api() {

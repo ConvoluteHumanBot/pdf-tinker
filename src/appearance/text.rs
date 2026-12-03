@@ -7,8 +7,13 @@
 
 use crate::error::{Error, Result};
 
+// The signing layout (`fit_text`, `helvetica_glyph`) is not used by form
+// filling, which sizes text by the field's rules.
+
 /// Smallest and largest automatic font size, in points.
+#[cfg_attr(not(feature = "sign"), allow(dead_code))]
 pub(crate) const MIN_AUTO_SIZE: f64 = 4.0;
+#[cfg_attr(not(feature = "sign"), allow(dead_code))]
 pub(crate) const MAX_AUTO_SIZE: f64 = 72.0;
 /// Line spacing, in em.
 pub(crate) const LEADING: f64 = 1.2;
@@ -46,6 +51,7 @@ pub(crate) fn block_height(size: f64, lines: usize, metrics: Metrics) -> f64 {
 ///
 /// The automatic size never breaks a word between characters to grow the
 /// text: only words wider than a line even at the smallest size are broken.
+#[cfg_attr(not(feature = "sign"), allow(dead_code))]
 pub(crate) fn fit_text(
     paragraphs: &[Vec<Glyph>],
     space: Glyph,
@@ -146,6 +152,7 @@ pub(crate) fn wrap(paragraphs: &[Vec<Glyph>], space: Glyph, max: f64, breakable:
 }
 
 /// The Helvetica glyph for `c`: its WinAnsi code (`?` if it has none).
+#[cfg_attr(not(feature = "sign"), allow(dead_code))]
 pub(crate) fn helvetica_glyph(c: char) -> Glyph {
     let code = win_ansi_code(c);
     Glyph {
@@ -156,7 +163,7 @@ pub(crate) fn helvetica_glyph(c: char) -> Glyph {
 }
 
 /// Helvetica width of a WinAnsi code, in 1/1000 em.
-fn width(code: u8) -> f64 {
+pub(crate) fn width(code: u8) -> f64 {
     let w = code
         .checked_sub(0x20)
         .and_then(|i| HELVETICA_WIN_ANSI.get(usize::from(i)));
@@ -166,12 +173,18 @@ fn width(code: u8) -> f64 {
 /// WinAnsiEncoding bytes for `text` (ISO 32000-1 Annex D); characters it
 /// lacks become `?`, tabs become spaces.
 #[cfg(test)]
-fn win_ansi(text: &str) -> Vec<u8> {
+fn win_ansi_bytes(text: &str) -> Vec<u8> {
     text.chars().map(win_ansi_code).collect()
 }
 
+#[cfg_attr(not(feature = "sign"), allow(dead_code))]
 fn win_ansi_code(c: char) -> u8 {
-    match c {
+    win_ansi(c).unwrap_or(b'?')
+}
+
+/// The WinAnsiEncoding code of `c` (tabs read as spaces), if it has one.
+pub(crate) fn win_ansi(c: char) -> Option<u8> {
+    Some(match c {
         '\t' => b' ',
         ' '..='~' | '\u{A0}'..='\u{FF}' => c as u8,
         '\u{20AC}' => 0x80, // €
@@ -201,8 +214,8 @@ fn win_ansi_code(c: char) -> u8 {
         '\u{0153}' => 0x9C, // œ
         '\u{017E}' => 0x9E, // ž
         '\u{0178}' => 0x9F, // Ÿ
-        _ => b'?',
-    }
+        _ => return None,
+    })
 }
 
 /// Helvetica widths for the WinAnsiEncoding codes 0x20..=0xFF (0 for
@@ -232,7 +245,7 @@ mod tests {
 
     #[test]
     fn win_ansi_mapping() {
-        assert_eq!(win_ansi("Città € – “x”\tΩ"), b"Citt\xe0 \x80 \x96 \x93x\x94 ?");
+        assert_eq!(win_ansi_bytes("Città € – “x”\tΩ"), b"Citt\xe0 \x80 \x96 \x93x\x94 ?");
     }
 
     #[test]

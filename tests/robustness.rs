@@ -33,6 +33,26 @@ fn exercise(data: &[u8]) {
         let _ = extractor.page_glyphs(0);
         let _ = doc.signatures();
         let _ = doc.docmdp_permissions();
+        #[cfg(feature = "form")]
+        {
+            let _ = doc.form_fields();
+            // Filling any field the damaged document still has: a result
+            // must always parse again, without repair.
+            use pdfrs::form::{AppearanceMode, FieldValue, FillOptions};
+            let options = FillOptions::default().with_appearances(AppearanceMode::NeedAppearances);
+            for (name, value) in [
+                ("Name", FieldValue::Text("x".into())),
+                ("agree", FieldValue::State("Off".into())),
+                ("color", FieldValue::State("Red".into())),
+                ("langs", FieldValue::Choices(vec!["en".into()])),
+            ] {
+                if let Ok(filled) = pdfrs::form::fill(&doc, &[(name, value)], &options) {
+                    let reread = Document::parse(&filled).expect("filled output parses");
+                    assert!(!reread.is_repaired(), "filled output needs no repair");
+                    let _ = reread.form_fields();
+                }
+            }
+        }
         let options = pdfrs::sign::SignOptions::default().with_reserved_size(16);
         if let Ok(prepared) = pdfrs::sign::prepare(&doc, &options) {
             assert_eq!(prepared.signed_data().len() + 2 + 2 * 16, prepared.to_vec().len());
@@ -136,6 +156,7 @@ fn seeds() -> Vec<Vec<u8>> {
         type0.build(),
         type0.build_compressed(),
         form,
+        sample_form(false),
         // Last: `embedded_program_seed_extracts_text` checks it.
         embedded.build(),
     ]
