@@ -16,7 +16,8 @@
 //! `TimeStamp`, which has its own flag, and the signature policy) always
 //! apply.
 
-use super::{SignOptions, SubFilter, read};
+use super::{SignOptions, SubFilter};
+use crate::acroform;
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::object::{Dict, Object, PdfString};
@@ -316,7 +317,7 @@ pub(crate) fn target_seed(doc: &Document<'_>, options: &SignOptions) -> Result<O
     let Some(name) = options.field_name.as_deref() else {
         return Ok(None);
     };
-    Ok(read::find_field(doc, name)?.and_then(|field| of_field(doc, &field.dict)))
+    Ok(acroform::find_field(doc, name)?.and_then(|field| of_field(doc, &field.dict)))
 }
 
 /// What the seed value changes in the signature being prepared.

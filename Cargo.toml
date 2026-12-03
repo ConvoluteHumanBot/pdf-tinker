@@ -24,6 +24,8 @@ default = ["text", "sign"]
 text = []
 # Signing strategy (incremental signatures, signature reading).
 sign = []
+# Form filling strategy (AcroForm reading and filling, incremental updates).
+form = []
 # Cryptographic backend for signing: CMS/PAdES signatures, verification,
 # timestamps, LTV. Pure Rust (RustCrypto), no C toolchain needed.
 pades = [

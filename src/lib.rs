@@ -40,6 +40,12 @@
 #![warn(missing_docs)]
 
 pub mod content;
+// AcroForm reading and appearance streams, shared by signing and form
+// filling.
+#[cfg(any(feature = "sign", feature = "form"))]
+mod acroform;
+#[cfg(any(feature = "sign", feature = "form"))]
+mod appearance;
 mod document;
 mod error;
 mod filters;
