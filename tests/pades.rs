@@ -1185,6 +1185,20 @@ fn write_samples_for_external_validation() {
     )
     .unwrap();
     std::fs::write(dir.join("tagged_approved.pdf"), &second).unwrap();
+    // An invisible approval, then a visible one: the second adds the page's /Tabs.
+    let invisible = pades::sign(
+        &Document::parse(&tagged).unwrap(),
+        &options().with_field_name("First"),
+        &signer(false),
+    )
+    .unwrap();
+    let second = pades::sign(
+        &Document::parse(&invisible).unwrap(),
+        &visible("Second", 150.0),
+        &signer(false),
+    )
+    .unwrap();
+    std::fs::write(dir.join("tagged_invisible_then_visible.pdf"), &second).unwrap();
     let first = pades::sign(&doc, &visible("First", 50.0), &signer(false)).unwrap();
     let second = pades::sign(
         &Document::parse(&first).unwrap(),
