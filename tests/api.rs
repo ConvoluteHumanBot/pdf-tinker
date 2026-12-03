@@ -230,6 +230,8 @@ fn seed_value_api() {
     let options = SignOptions::default().with_lock_document(true);
     let _: Option<bool> = options.lock_document;
     assert_eq!(SignOptions::default().lock_document, None);
+    let options = SignOptions::default().with_tooltip("Signature");
+    let _: Option<String> = options.tooltip;
 
     let pdf = common::document_with_empty_signature_fields(
         &[(

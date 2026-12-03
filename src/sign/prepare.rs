@@ -7,11 +7,13 @@ use super::date::pdf_date;
 use super::{DocMdpPermissions, SignOptions, SignedData, SubFilter, appearance};
 use super::{read, seed};
 use crate::acroform;
+use crate::appearance::pdfa::pdfua_part;
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::geom::Rect;
 use crate::object::{Dict, Name, ObjId, Object, Stream};
 use crate::page::Page;
+use crate::tagged::{Structure, set_structure_tab_order};
 use crate::write::{IncrementalUpdate, name, text_string, write_object};
 
 /// Width reserved for the three `/ByteRange` numbers after the leading 0:
@@ -174,6 +176,16 @@ pub(crate) fn prepare_with<'a>(
             ));
         }
         let name = new_field_name(doc, options)?;
+        // ISO 14289-1 7.18.1: a visible field's tooltip is its accessible
+        // name (zero-size widgets are not checked, as veraPDF reads it).
+        let visible = sub_filter != SubFilter::EtsiRfc3161
+            && (options.rect.is_some_and(has_area) || !options.additional_widgets.is_empty());
+        let blank = options.tooltip.as_deref().is_none_or(|t| t.trim().is_empty());
+        if visible && blank && pdfua_part(doc).is_some() {
+            return Err(Error::InvalidInput(
+                "PDF/UA needs a tooltip on a visible signature field: set SignOptions::tooltip",
+            ));
+        }
         let page = doc.page(options.page)?;
         let page_id = page
             .id()
@@ -253,13 +265,23 @@ pub(crate) fn prepare_with<'a>(
         Target::New(ref name, ref page, page_id) => {
             // `plan` refuses to lock with a document timestamp.
             let lock_id = plan.lock.then(|| update.add(Object::Dictionary(new_lock())));
-            let field_id = if is_timestamp {
-                timestamp_field(doc, &mut update, options, name, sig_id, (page, page_id))?
-            } else if options.additional_widgets.is_empty() {
-                single_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), lock_id)?
-            } else {
-                multi_widget_field(doc, &mut update, options, name, sig_id, (page, page_id), lock_id)?
+            // Visible widgets join the logical structure of tagged documents.
+            let mut structure = if is_timestamp { None } else { Structure::load(doc) };
+            let new = NewField {
+                name,
+                sig_id,
+                lock: lock_id,
             };
+            let field_id = if is_timestamp {
+                timestamp_field(doc, &mut update, options, &new, (page, page_id))?
+            } else if options.additional_widgets.is_empty() {
+                single_widget_field(doc, &mut update, options, &new, (page, page_id), structure.as_mut())?
+            } else {
+                multi_widget_field(doc, &mut update, options, &new, (page, page_id), structure.as_mut())?
+            };
+            if let Some(structure) = structure {
+                structure.write(&mut update);
+            }
             let lock = lock_id.and_then(|_| acroform::lock_params(doc, &new_lock()));
             (add_to_acroform(doc, &mut update, &mut catalog, field_id), lock)
         }
@@ -340,6 +362,11 @@ fn existing_field<'a>(doc: &Document<'a>, options: &SignOptions) -> Result<acrof
     if options.rect.is_some() || !options.additional_widgets.is_empty() {
         return Err(Error::InvalidInput(
             "an existing field keeps its widgets: rect and additional widgets are only for new fields",
+        ));
+    }
+    if options.tooltip.is_some() {
+        return Err(Error::InvalidInput(
+            "an existing field keeps its tooltip: a tooltip is only for new fields",
         ));
     }
     let name = options
@@ -602,6 +629,19 @@ fn set_sig_flags<'a>(doc: &Document<'a>, update: &mut IncrementalUpdate<'_, 'a>,
     }
 }
 
+/// A new signature field: its name, signature dictionary and lock
+/// dictionary (if any).
+struct NewField<'n> {
+    name: &'n str,
+    sig_id: ObjId,
+    lock: Option<ObjId>,
+}
+
+/// Whether a widget rectangle has an area (a visible widget).
+fn has_area(r: Rect) -> bool {
+    r.width() != 0.0 && r.height() != 0.0
+}
+
 /// A new document timestamp field: a zero-size widget without `/AP`, only
 /// the data needed to add a document timestamp, so validators see an LTA
 /// update, not a form change (ISO 32000-2 Table 257). PDF/A-2/3 exempt
@@ -610,29 +650,27 @@ fn timestamp_field<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
     options: &SignOptions,
-    field_name: &str,
-    sig_id: ObjId,
+    new: &NewField<'_>,
     (page, page_id): (&Page<'a>, ObjId),
 ) -> Result<ObjId> {
     if !options.additional_widgets.is_empty() {
         return Err(Error::InvalidInput("a document timestamp has no appearance"));
     }
-    let field = field_dict(field_name, sig_id, page_id, Rect::default(), None, None);
+    let field = field_dict(options, new, page_id, Rect::default(), None);
     let field_id = update.add(Object::Dictionary(field));
-    add_to_page(doc, update, page, page_id, &[field_id]);
+    add_to_page(doc, update, page, page_id, &[field_id], false);
     Ok(field_id)
 }
 
-/// A new field with one widget: a merged field and widget dictionary, with
-/// the lock dictionary `lock` if any.
+/// A new field with one widget: a merged field and widget dictionary. In a
+/// tagged document a visible widget gets a structure element.
 fn single_widget_field<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
     options: &SignOptions,
-    field_name: &str,
-    sig_id: ObjId,
+    new: &NewField<'_>,
     (page, page_id): (&Page<'a>, ObjId),
-    lock: Option<ObjId>,
+    structure: Option<&mut Structure<'a>>,
 ) -> Result<ObjId> {
     let rect = options.rect.unwrap_or_default();
     let mut shared = appearance::Shared::for_document(doc);
@@ -641,18 +679,21 @@ fn single_widget_field<'a>(
         _ => empty_appearance(rect),
     };
     let appearance = update.add(appearance_stream);
-    let field_id = update.add(Object::Dictionary(field_dict(
-        field_name,
-        sig_id,
-        page_id,
-        rect,
-        Some(appearance),
-        lock,
-    )));
-    add_to_page(doc, update, page, page_id, &[field_id]);
+    let field_id = update.allocate();
+    let mut field = field_dict(options, new, page_id, rect, Some(appearance));
+    let tagged = match structure.filter(|_| has_area(rect)) {
+        Some(structure) => {
+            if let Some(k) = structure.added(doc, update, page_id, field_id) {
+                field.insert(key("StructParent"), Object::Integer(k));
+            }
+            true
+        }
+        None => false,
+    };
+    update.set(field_id, Object::Dictionary(field));
+    add_to_page(doc, update, page, page_id, &[field_id], tagged);
     Ok(field_id)
 }
-
 fn key(k: &str) -> Name<'static> {
     Name::new(k.as_bytes().to_vec())
 }
@@ -681,24 +722,26 @@ fn empty_appearance(rect: Rect) -> Object<'static> {
 
 /// The merged signature field and widget annotation.
 fn field_dict(
-    field_name: &str,
-    sig: ObjId,
+    options: &SignOptions,
+    new: &NewField<'_>,
     page: ObjId,
     rect: Rect,
     appearance: Option<ObjId>,
-    lock: Option<ObjId>,
 ) -> Dict<'static> {
     let mut field = Dict::new();
     field.insert(key("Type"), name("Annot"));
     field.insert(key("Subtype"), name("Widget"));
     field.insert(key("FT"), name("Sig"));
-    field.insert(key("T"), text_string(field_name));
-    field.insert(key("V"), Object::Reference(sig));
+    field.insert(key("T"), text_string(new.name));
+    if let Some(tooltip) = &options.tooltip {
+        field.insert(key("TU"), text_string(tooltip));
+    }
+    field.insert(key("V"), Object::Reference(new.sig_id));
     // Then the widget entries after /Type and /Subtype (same key order as always).
     for (k, v) in widget_dict(page, rect, appearance).iter().skip(2) {
         field.insert(k.clone(), v.clone());
     }
-    if let Some(lock) = lock {
+    if let Some(lock) = new.lock {
         field.insert(key("Lock"), Object::Reference(lock));
     }
     field
@@ -731,18 +774,18 @@ fn multi_widget_field<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
     options: &SignOptions,
-    field_name: &str,
-    sig_id: ObjId,
+    new: &NewField<'_>,
     first_page: (&Page<'a>, ObjId),
-    lock: Option<ObjId>,
+    mut structure: Option<&mut Structure<'a>>,
 ) -> Result<ObjId> {
     let field_id = update.allocate();
     let mut shared = appearance::Shared::for_document(doc);
     // Appearance stream per (visible, width, height, rotation).
     let mut appearances: HashMap<(bool, u64, u64, i32), ObjId> = HashMap::new();
-    // Pages in first-use order, each with its widgets.
-    let mut pages: Vec<(usize, Page<'a>, ObjId, Vec<ObjId>)> =
-        vec![(options.page, first_page.0.clone(), first_page.1, Vec::new())];
+    // Pages in first-use order, each with its widgets and whether one of
+    // them joined the logical structure.
+    let mut pages: Vec<(usize, Page<'a>, ObjId, Vec<ObjId>, bool)> =
+        vec![(options.page, first_page.0.clone(), first_page.1, Vec::new(), false)];
     let places = std::iter::once((options.page, options.rect))
         .chain(options.additional_widgets.iter().map(|w| (w.page, Some(w.rect))));
     let mut kids = Vec::new();
@@ -754,7 +797,7 @@ fn multi_widget_field<'a>(
                 let id = page
                     .id()
                     .ok_or(Error::InvalidInput("the target page is not an indirect object"))?;
-                pages.push((page_index, page, id, Vec::new()));
+                pages.push((page_index, page, id, Vec::new(), false));
                 pages.len() - 1
             }
         };
@@ -776,40 +819,58 @@ fn multi_widget_field<'a>(
         };
         let mut widget = widget_dict(pages[slot].2, r, Some(appearance));
         widget.insert(key("Parent"), Object::Reference(field_id));
-        let widget_id = update.add(Object::Dictionary(widget));
+        let widget_id = update.allocate();
+        if let Some(structure) = structure.as_deref_mut().filter(|_| has_area(r)) {
+            if let Some(k) = structure.added(doc, update, pages[slot].2, widget_id) {
+                widget.insert(key("StructParent"), Object::Integer(k));
+            }
+            pages[slot].4 = true;
+        }
+        update.set(widget_id, Object::Dictionary(widget));
         pages[slot].3.push(widget_id);
         kids.push(Object::Reference(widget_id));
     }
     let mut field = Dict::new();
     field.insert(key("FT"), name("Sig"));
-    field.insert(key("T"), text_string(field_name));
-    field.insert(key("V"), Object::Reference(sig_id));
+    field.insert(key("T"), text_string(new.name));
+    if let Some(tooltip) = &options.tooltip {
+        field.insert(key("TU"), text_string(tooltip));
+    }
+    field.insert(key("V"), Object::Reference(new.sig_id));
     field.insert(key("Kids"), Object::Array(kids));
-    if let Some(lock) = lock {
+    if let Some(lock) = new.lock {
         field.insert(key("Lock"), Object::Reference(lock));
     }
     update.set(field_id, Object::Dictionary(field));
-    for (_, page, page_id, widgets) in &pages {
-        add_to_page(doc, update, page, *page_id, widgets);
+    for (_, page, page_id, widgets, tagged) in &pages {
+        add_to_page(doc, update, page, *page_id, widgets, *tagged);
     }
     Ok(field_id)
 }
 
 /// Adds widgets to the page's `/Annots`, rewriting only what holds them:
 /// the annotation array object if indirect, otherwise the page dictionary.
+/// With `tagged` (a widget joined the logical structure), a page without a
+/// tab order gets `/Tabs /S`, so its dictionary is rewritten too.
 fn add_to_page<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
     page: &Page<'a>,
     page_id: ObjId,
     widgets: &[ObjId],
+    tagged: bool,
 ) {
     let new = widgets.iter().map(|&w| Object::Reference(w));
+    let mut dict = page.dict().clone();
+    let tabs = tagged && set_structure_tab_order(&mut dict);
     let annots = page.dict().get("Annots");
     if let Some(Object::Reference(array_id)) = annots {
         if let Ok(Object::Array(mut items)) = doc.deref(&Object::Reference(*array_id)) {
             items.extend(new);
             update.set(*array_id, Object::Array(items));
+            if tabs {
+                update.set(page_id, Object::Dictionary(dict));
+            }
             return;
         }
     }
@@ -818,7 +879,6 @@ fn add_to_page<'a>(
         _ => Vec::new(),
     };
     items.extend(new);
-    let mut dict = page.dict().clone();
     dict.insert(key("Annots"), Object::Array(items));
     update.set(page_id, Object::Dictionary(dict));
 }

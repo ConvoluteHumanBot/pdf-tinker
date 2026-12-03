@@ -23,6 +23,7 @@ use crate::error::{Error, Result};
 use crate::geom::Rect;
 use crate::object::{Dict, Name, ObjId, Object};
 use crate::page::Page;
+use crate::tagged::set_structure_tab_order;
 use crate::write::{IncrementalUpdate, name, text_string};
 
 /// The `/DR` font resource new text and choice fields name in their `/DA`.
@@ -187,8 +188,8 @@ pub struct NewField {
     /// with [`FieldFlags::COMB`].
     pub max_len: Option<u32>,
     /// The name shown to users (`/TU`), also read by screen readers: PDF/UA
-    /// requires one on every field, so fields without one are refused in
-    /// documents that declare PDF/UA.
+    /// requires one on every visible field, so visible fields without one
+    /// are refused in documents that declare PDF/UA.
     pub tooltip: Option<String>,
     /// Text and choice fields: the font size in points, `0` for automatic
     /// (default).
@@ -435,8 +436,11 @@ impl AddOptions {
 ///   Helvetica cannot draw, and any text in a PDF/A or PDF/UA document,
 ///   needs [`AddOptions::font`]; text that does not fit is refused.
 /// - **PDF/UA documents** (`pdfuaid:part` in the XMP metadata): every new
-///   field needs a [tooltip](NewField::with_tooltip) (ISO 14289-1 7.18.1;
-///   parent fields added for dotted names have no widget and need none).
+///   field with a visible widget needs a [tooltip](NewField::with_tooltip)
+///   (ISO 14289-1 7.18.1; as veraPDF checks it, zero-size widgets, such as an
+///   invisible signature field's, and parent fields added for dotted names,
+///   which have none, need no tooltip). The same rule applies to new
+///   signature fields made by signing (`sign::SignOptions::tooltip`).
 /// - **Check boxes and radio buttons:** an on and an off appearance per
 ///   widget, the mark drawn with paths ([`ButtonStyle`]).
 /// - **Signature fields:** empty, one widget, for signing later
@@ -530,8 +534,7 @@ impl<'a> Pages<'a> {
             let new = widgets.iter().map(|&w| Object::Reference(w));
             let mut dict = page.dict().clone();
             let mut dict_changed = false;
-            if tagged && !dict.contains_key("Tabs") {
-                dict.insert(key("Tabs"), name("S"));
+            if tagged && set_structure_tab_order(&mut dict) {
                 dict_changed = true;
             }
             let annots = dict.get("Annots").cloned();
@@ -917,9 +920,13 @@ fn update<'d, 'a>(
         if field.widgets.iter().any(|w| w.page >= page_count) {
             return Err(err("a widget's page does not exist"));
         }
-        // ISO 14289-1 7.18.1: a field's tooltip is its accessible name.
-        if pdfua && field.tooltip.as_deref().is_none_or(|t| t.trim().is_empty()) {
-            return Err(err("PDF/UA needs a tooltip on every field (with_tooltip)"));
+        // ISO 14289-1 7.18.1: a visible field's tooltip is its accessible name.
+        let visible = field
+            .widgets
+            .iter()
+            .any(|w| w.rect.width() != 0.0 && w.rect.height() != 0.0);
+        if pdfua && visible && field.tooltip.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            return Err(err("PDF/UA needs a tooltip on every visible field (with_tooltip)"));
         }
     }
 

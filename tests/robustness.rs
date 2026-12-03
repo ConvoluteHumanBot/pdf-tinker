@@ -102,13 +102,17 @@ fn exercise(data: &[u8]) {
             let reread = Document::parse(&signed).expect("signed output parses");
             let _ = reread.signatures();
         }
-        let widgets = options
-            .clone()
-            .with_additional_widget(0, pdfrs::Rect::new(0.0, 0.0, 9.0, 9.0));
-        if let Ok(prepared) = pdfrs::sign::prepare(&doc, &widgets) {
-            let signed = prepared.embed(&[1]).expect("fits the reserved space");
-            let reread = Document::parse(&signed).expect("signed output with widgets parses");
-            let _ = reread.signatures();
+        // Visible widgets (they join the structure of tagged documents).
+        let place = pdfrs::Rect::new(0.0, 0.0, 9.0, 9.0);
+        let widgets = options.clone().with_additional_widget(0, place);
+        let visible = options.clone().with_rect(place).with_tooltip("Signature");
+        for options in [widgets, visible] {
+            if let Ok(prepared) = pdfrs::sign::prepare(&doc, &options) {
+                let signed = prepared.embed(&[1]).expect("fits the reserved space");
+                let reread = Document::parse(&signed).expect("signed output with widgets parses");
+                assert!(!reread.is_repaired(), "signed output needs no repair");
+                let _ = reread.signatures();
+            }
         }
         // Filling an existing field (the usual names of empty fields), with
         // its seed value, and locking the document.

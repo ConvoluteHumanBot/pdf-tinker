@@ -49,7 +49,6 @@ pub(crate) fn pdfa_part(doc: &Document<'_>) -> Option<u32> {
 
 /// The PDF/UA part the document declares (1 for ISO 14289-1, 2 for
 /// ISO 14289-2), if any.
-#[cfg(feature = "form")]
 pub(crate) fn pdfua_part(doc: &Document<'_>) -> Option<u32> {
     part_in_xmp(&xmp(doc)?, PDFUAID_NS).filter(|&p| p >= 1)
 }

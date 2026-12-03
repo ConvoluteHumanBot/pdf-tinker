@@ -95,35 +95,44 @@ fn corpus_documents_can_be_signed() {
         }
         let before = doc.extract_text().ok();
         let existing = doc.signatures().map(|s| s.len()).unwrap_or(0);
-        let signed = match pdfrs::sign::sign(&doc, &SignOptions::default().with_reserved_size(64), &signer) {
-            Ok(s) => s,
-            Err(e) => {
-                failures.push(format!("document #{doc_index}: signing failed: {e}"));
-                continue;
+        // Invisible, and visible (in tagged documents the widget joins the
+        // logical structure).
+        let invisible = SignOptions::default().with_reserved_size(64);
+        let visible = invisible
+            .clone()
+            .with_rect(pdfrs::Rect::new(20.0, 20.0, 120.0, 50.0))
+            .with_tooltip("Signature");
+        for (kind, options) in [("invisible", &invisible), ("visible", &visible)] {
+            let signed = match pdfrs::sign::sign(&doc, options, &signer) {
+                Ok(s) => s,
+                Err(e) => {
+                    failures.push(format!("document #{doc_index}: {kind} signing failed: {e}"));
+                    continue;
+                }
+            };
+            let check = || -> Result<(), String> {
+                if !signed.starts_with(&data) {
+                    return Err("original bytes changed".into());
+                }
+                let doc = pdfrs::Document::parse(&signed).map_err(|e| format!("does not parse: {e}"))?;
+                if doc.is_repaired() {
+                    return Err("signed file needed repair".into());
+                }
+                let sigs = doc.signatures().map_err(|e| e.to_string())?;
+                if sigs.len() != existing + 1 {
+                    return Err(format!("{} signatures, expected {}", sigs.len(), existing + 1));
+                }
+                if sigs.last().map(|s| s.coverage) != Some(Coverage::WholeDocument) {
+                    return Err("new signature does not cover the whole file".into());
+                }
+                if doc.extract_text().ok() != before {
+                    return Err("extracted text changed".into());
+                }
+                Ok(())
+            };
+            if let Err(e) = check() {
+                failures.push(format!("document #{doc_index}, {kind}: {e}"));
             }
-        };
-        let check = || -> Result<(), String> {
-            if !signed.starts_with(&data) {
-                return Err("original bytes changed".into());
-            }
-            let doc = pdfrs::Document::parse(&signed).map_err(|e| format!("does not parse: {e}"))?;
-            if doc.is_repaired() {
-                return Err("signed file needed repair".into());
-            }
-            let sigs = doc.signatures().map_err(|e| e.to_string())?;
-            if sigs.len() != existing + 1 {
-                return Err(format!("{} signatures, expected {}", sigs.len(), existing + 1));
-            }
-            if sigs.last().map(|s| s.coverage) != Some(Coverage::WholeDocument) {
-                return Err("new signature does not cover the whole file".into());
-            }
-            if doc.extract_text().ok() != before {
-                return Err("extracted text changed".into());
-            }
-            Ok(())
-        };
-        if let Err(e) = check() {
-            failures.push(format!("document #{doc_index}: {e}"));
         }
     }
     assert!(failures.is_empty(), "signing failures:\n{}", failures.join("\n"));

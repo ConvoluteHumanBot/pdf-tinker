@@ -757,33 +757,22 @@ fn fonts_and_pdfa() {
     form::add_fields(&Document::parse(&pdfa).unwrap(), &[ascii()], &options).unwrap();
 }
 
-/// [`tagged_form`] declaring PDF/UA-1 in its XMP metadata, with a `/Lang`
-/// (an appended revision: metadata object 50 and a new catalog).
-fn pdfua_form() -> Vec<u8> {
-    let xmp = PDFUA_XMP.as_bytes();
-    let mut metadata = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n", xmp.len()).into_bytes();
-    metadata.extend_from_slice(xmp);
-    metadata.extend_from_slice(b"\nendstream");
-    let catalog = b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 7 0 R /MarkInfo << /Marked true >> \
-        /AcroForm << /Fields [10 0 R 12 0 R 14 0 R] >> /Metadata 50 0 R /Lang (en-US) \
-        /ViewerPreferences << /DisplayDocTitle true >> >>";
-    append_update(&tagged_form(true), &[(1, catalog.to_vec()), (50, metadata)], 1)
-}
-
 #[test]
 fn pdfua_documents() {
-    let pdf = pdfua_form();
+    let pdf = pdfua_tagged_form();
     let r = rect(100.0, 400.0, 300.0, 420.0);
-    let tooltip = "PDF/UA needs a tooltip on every field (with_tooltip)";
+    let tooltip = "PDF/UA needs a tooltip on every visible field (with_tooltip)";
     // Every new field needs a tooltip, even without text.
     assert_eq!(reason(add(&pdf, &[NewField::text("t", 0, r)])), tooltip);
     assert_eq!(
         reason(add(&pdf, &[NewField::text("t", 0, r).with_tooltip(" ")])),
         tooltip
     );
-    let sig = NewField::signature("s", 0, rect(0.0, 0.0, 0.0, 0.0));
-    assert_eq!(reason(add(&pdf, std::slice::from_ref(&sig))), tooltip);
-    add(&pdf, &[sig.with_tooltip("Signature")]).unwrap();
+    let sig = |r| NewField::signature("s", 0, r);
+    assert_eq!(reason(add(&pdf, &[sig(r)])), tooltip);
+    add(&pdf, &[sig(r).with_tooltip("Signature")]).unwrap();
+    // An invisible signature field needs none.
+    add(&pdf, &[sig(rect(0.0, 0.0, 0.0, 0.0))]).unwrap();
     // Text needs an embedded font (ISO 14289-1 7.21.4.1).
     let ab = NewField::text("t", 0, r)
         .with_tooltip("T")
@@ -860,8 +849,8 @@ fn corpus_documents_get_new_fields() {
     // type on its first and last page. The original bytes are kept, the
     // result parses without repair, the extracted text is unchanged, and the
     // old fields read as before, followed by the new ones. Only counts are
-    // printed. With PDFRS_CREATE_OUT=<dir>, writes `<n>.pdf` and
-    // `<n>.new.pdf` for external checks.
+    // printed. With PDFRS_CREATE_OUT=<dir>, writes `<n>.pdf`, `<n>.new.pdf`
+    // and `<n>.signed.pdf` (signed visibly) for external checks.
     let out_dir = std::env::var_os("PDFRS_CREATE_OUT").map(std::path::PathBuf::from);
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let mut pdfs = [dir.clone(), dir.join("private")]
@@ -907,6 +896,13 @@ fn corpus_documents_get_new_fields() {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join(format!("{n}.pdf")), &data).unwrap();
             std::fs::write(dir.join(format!("{n}.new.pdf")), &out).unwrap();
+            // And signed visibly, for the signature widget's structure.
+            let options = SignOptions::default()
+                .with_rect(rect(20.0, 100.0, 120.0, 130.0))
+                .with_tooltip("Signature")
+                .with_reserved_size(16);
+            let signed = pdfrs::sign::prepare(&doc, &options).unwrap().embed(&[1]).unwrap();
+            std::fs::write(dir.join(format!("{n}.signed.pdf")), &signed).unwrap();
         }
         let reread = Document::parse(&out).unwrap();
         assert!(!reread.is_repaired(), "document {n}");
@@ -937,8 +933,8 @@ fn corpus_documents_get_new_fields() {
 /// veraPDF checks the tagged sample against PDF/UA-1): `910.pdf` (a plain
 /// document with every field type), `911.pdf` (a tagged form with new
 /// fields), `912.pdf` (a rotated page), `913.pdf` (a PDF/UA form with new
-/// fields, with `913.orig.pdf`) and `914.pdf` (that form signed visibly:
-/// signing adds no structure element yet).
+/// fields, with `913.orig.pdf`), `914.pdf` (that form signed visibly),
+/// `915.pdf` (signed invisibly) and `916.pdf` (a document timestamp field).
 #[test]
 fn write_samples() {
     let Some(dir) = std::env::var_os("PDFRS_CREATE_OUT").map(std::path::PathBuf::from) else {
@@ -976,7 +972,7 @@ fn write_samples() {
     ];
     std::fs::write(dir.join("912.pdf"), add(&rotated, &new).unwrap()).unwrap();
 
-    let pdfua = pdfua_form();
+    let pdfua = pdfua_tagged_form();
     let font = form::TrueTypeFont::from_bytes(test_font(0)).unwrap();
     let new = [
         NewField::text("extra", 0, rect(100.0, 400.0, 300.0, 420.0))
@@ -999,10 +995,24 @@ fn write_samples() {
     let options = SignOptions::default()
         .with_rect(rect(350.0, 200.0, 500.0, 240.0))
         .with_appearance(look)
+        .with_tooltip("Approval")
         .with_reserved_size(16);
     let signed = pdfrs::sign::prepare(&Document::parse(&pdfua).unwrap(), &options)
         .unwrap()
         .embed(&[1])
         .unwrap();
     std::fs::write(dir.join("914.pdf"), signed).unwrap();
+    for (n, sub_filter) in [
+        (915, pdfrs::sign::SubFilter::AdbePkcs7Detached),
+        (916, pdfrs::sign::SubFilter::EtsiRfc3161),
+    ] {
+        let options = SignOptions::default()
+            .with_sub_filter(sub_filter)
+            .with_reserved_size(16);
+        let signed = pdfrs::sign::prepare(&Document::parse(&pdfua).unwrap(), &options)
+            .unwrap()
+            .embed(&[1])
+            .unwrap();
+        std::fs::write(dir.join(format!("{n}.pdf")), signed).unwrap();
+    }
 }

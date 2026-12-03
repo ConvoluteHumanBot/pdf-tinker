@@ -628,6 +628,19 @@ pub const PDFUA_XMP: &str = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\
      <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Form</rdf:li></rdf:Alt></dc:title></rdf:Description>\
      </rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
 
+/// [`tagged_form`] declaring PDF/UA-1 in its XMP metadata, with a `/Lang`
+/// (an appended revision: metadata object 50 and a new catalog).
+pub fn pdfua_tagged_form() -> Vec<u8> {
+    let xmp = PDFUA_XMP.as_bytes();
+    let mut metadata = format!("<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n", xmp.len()).into_bytes();
+    metadata.extend_from_slice(xmp);
+    metadata.extend_from_slice(b"\nendstream");
+    let catalog = b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 7 0 R /MarkInfo << /Marked true >> \
+        /AcroForm << /Fields [10 0 R 12 0 R 14 0 R] >> /Metadata 50 0 R /Lang (en-US) \
+        /ViewerPreferences << /DisplayDocTitle true >> >>";
+    append_update(&tagged_form(true), &[(1, catalog.to_vec()), (50, metadata)], 1)
+}
+
 /// Single-page document with Helvetica as `/F1`.
 pub fn single_page(content: &str) -> Vec<u8> {
     text_document(&[content]).build()

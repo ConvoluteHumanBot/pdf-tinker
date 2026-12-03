@@ -1161,6 +1161,51 @@ fn write_samples_for_external_validation() {
     let invisible = options().with_field_name("Approval");
     let approved = pades::sign(&Document::parse(&certified).unwrap(), &invisible, &signer(false)).unwrap();
     std::fs::write(dir.join("certified_approved_invisible.pdf"), &approved).unwrap();
+    // Tagged documents: visible signatures add structure elements and the
+    // page's tab order. Two approvals, and an approval after a P = 2
+    // certification (compare with certified_approved.pdf).
+    let tagged = tagged_form(true);
+    let visible = |name: &str, y: f64| {
+        options()
+            .with_field_name(name)
+            .with_rect(Rect::new(300.0, y, 550.0, y + 60.0))
+            .with_appearance(Appearance::default().with_text(format!("{name} by Alice")))
+            .with_tooltip(name)
+    };
+    let first = pades::sign(
+        &Document::parse(&tagged).unwrap(),
+        &visible("First", 50.0),
+        &signer(false),
+    )
+    .unwrap();
+    let second = pades::sign(
+        &Document::parse(&first).unwrap(),
+        &visible("Second", 150.0),
+        &signer(false),
+    )
+    .unwrap();
+    std::fs::write(dir.join("tagged_approved.pdf"), &second).unwrap();
+    let first = pades::sign(&doc, &visible("First", 50.0), &signer(false)).unwrap();
+    let second = pades::sign(
+        &Document::parse(&first).unwrap(),
+        &visible("Second", 150.0),
+        &signer(false),
+    )
+    .unwrap();
+    std::fs::write(dir.join("approved_twice.pdf"), &second).unwrap();
+    let certified = pades::sign(
+        &Document::parse(&tagged).unwrap(),
+        &options().with_certification(DocMdpPermissions::FillFormsAndSign),
+        &signer(false),
+    )
+    .unwrap();
+    let approved = pades::sign(
+        &Document::parse(&certified).unwrap(),
+        &visible("Approval", 50.0),
+        &signer(false),
+    )
+    .unwrap();
+    std::fs::write(dir.join("tagged_certified_approved.pdf"), &approved).unwrap();
     // P = 1, then B-LT and B-LTA updates: permitted.
     let locked = pades::sign(
         &doc,
