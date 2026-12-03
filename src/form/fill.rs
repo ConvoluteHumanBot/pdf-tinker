@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 
 use super::appearance::{self, Job, Shown};
+use super::pdfa::pdfa_part;
 use super::read;
 use super::{FieldFlags, FieldType, FieldValue, FormField};
 use crate::acroform::{self, DocMdpPermissions, Field};
@@ -28,11 +29,21 @@ pub enum AppearanceMode {
     /// filled field (default). Needed for PDF/A and for viewers that do not
     /// build appearances themselves.
     ///
-    /// The text is drawn with the field's font (`/DA`) when pdfrs can use
-    /// it: a simple font with WinAnsiEncoding and widths that is not a
-    /// subset, or non-embedded Helvetica or Courier. Otherwise, or for
-    /// characters outside WinAnsiEncoding, with [`FillOptions::font`],
-    /// embedded once for all fields; without one, an [`Error::FormField`].
+    /// Fonts (pdfrs bundles none, so the caller fills the gaps):
+    ///
+    /// - With [`FillOptions::font`], every text is drawn with it (embedded
+    ///   once for all fields), except where the field's own font is an
+    ///   embedded font that can draw it.
+    /// - Without, the field's font (`/DA`) when pdfrs can use it: a simple
+    ///   font with WinAnsiEncoding and widths that is not a subset, or
+    ///   standard Helvetica or Courier (not embedded).
+    /// - In a PDF/A document (`pdfaid:part` in its XMP metadata), only
+    ///   embedded fonts: a field font that is not embedded needs
+    ///   [`FillOptions::font`].
+    ///
+    /// Text no available font can draw (characters outside WinAnsiEncoding,
+    /// a subset font, a missing caller glyph) is an error
+    /// ([`Error::FormField`], [`Error::MissingGlyph`]), never a substitute.
     ///
     /// Layout follows the field: alignment (`/Q`), multiline (wrapped,
     /// top-aligned), comb (one character per cell), list boxes (rows from
@@ -47,8 +58,9 @@ pub enum AppearanceMode {
     Generate,
     /// The widgets keep their old appearance and the AcroForm's
     /// `/NeedAppearances` is set, asking the viewer to build new ones. PDF
-    /// 2.0 deprecates it and PDF/A forbids it; viewers that ignore it show
-    /// the old appearance.
+    /// 2.0 deprecates it; viewers that ignore it show the old appearance.
+    /// PDF/A forbids it: refused in a PDF/A document
+    /// ([`Error::Unsupported`]).
     NeedAppearances,
 }
 
@@ -62,9 +74,10 @@ pub struct FillOptions {
     /// How text and choice fields get their appearance. Default:
     /// [`AppearanceMode::Generate`].
     pub appearances: AppearanceMode,
-    /// The font for generated appearances whose field font cannot draw the
-    /// text (see [`AppearanceMode::Generate`]). Embedded once, as a subset
-    /// when its license allows, in the form PDF/A requires. Default: none.
+    /// The font for generated appearances (see [`AppearanceMode::Generate`]),
+    /// needed for text the field's font cannot draw and, in PDF/A documents,
+    /// for fields whose font is not embedded. Embedded once, as a subset when
+    /// its license allows, in the form PDF/A requires. Default: none.
     pub font: Option<TrueTypeFont>,
     /// Whether read-only fields ([`FieldFlags::READ_ONLY`]) may be filled.
     /// Default: `false`, they are refused ([`Error::FormField`]).
@@ -310,9 +323,15 @@ fn update<'d, 'a>(
     if !jobs.is_empty() {
         match options.appearances {
             AppearanceMode::Generate => {
-                appearance::generate(doc, &mut update, acroform.as_ref(), jobs, options.font.as_ref())?;
+                let pdfa = pdfa_part(doc).is_some();
+                appearance::generate(doc, &mut update, acroform.as_ref(), jobs, options.font.as_ref(), pdfa)?;
             }
             AppearanceMode::NeedAppearances => {
+                if pdfa_part(doc).is_some() {
+                    return Err(Error::Unsupported(
+                        "/NeedAppearances in a PDF/A document (PDF/A forbids it): use AppearanceMode::Generate",
+                    ));
+                }
                 let f = form
                     .as_mut()
                     .ok_or(Error::InvalidInput("the document has no AcroForm"))?;

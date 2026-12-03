@@ -281,6 +281,66 @@ fn read_only_fields_need_the_option() {
     assert_eq!(field(&out, "own").value, FieldValue::Text("A".into()));
     assert_eq!(field(&out, "parent.kid").value, FieldValue::Text("B".into()));
 }
+/// A form declaring PDF/A-2b in its XMP metadata (only the declaration:
+/// enough for pdfrs to apply PDF/A's rules).
+fn pdfa_declared_form() -> Vec<u8> {
+    let mut b = text_document(&[""]);
+    let xmp = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+               <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+               <rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\
+               <pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance>\
+               </rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+    let metadata = b.add_stream("/Type /Metadata /Subtype /XML", xmp.as_bytes());
+    let name = b.add("<< /FT /Tx /T (name) /F 4 /Rect [100 700 300 720] /DA (/Helv 0 Tf 0 g) >>");
+    let agree = b.add_stream("/Type /XObject /Subtype /Form /BBox [0 0 12 12]", b"");
+    let check = b.add(&format!(
+        "<< /FT /Btn /T (agree) /F 4 /AS /Off /Rect [100 650 112 662] /AP << /N << /Yes {agree} 0 R /Off {agree} 0 R >> >> >>"
+    ));
+    b.set(
+        1,
+        &format!(
+            "<< /Type /Catalog /Pages 2 0 R /Metadata {metadata} 0 R \
+             /AcroForm << /Fields [{name} 0 R {check} 0 R] /DA (/Helv 0 Tf 0 g) >> >>"
+        ),
+    );
+    b.build()
+}
+
+#[test]
+fn pdfa_documents_need_embedded_fonts() {
+    let pdf = pdfa_declared_form();
+    // Standard Helvetica is not embedded: refused, not written.
+    assert_eq!(
+        reason(fill(&pdf, &[("name", text("AB"))], &FillOptions::default())),
+        "PDF/A needs embedded fonts and the field's font is not: set FillOptions::font"
+    );
+    // With a caller font: embedded.
+    let font = form::TrueTypeFont::from_bytes(test_font(0)).unwrap();
+    let options = FillOptions::default().with_font(font);
+    let out = fill(&pdf, &[("name", text("AB"))], &options).unwrap();
+    let (content, _) = appearance_of(&out, b"name");
+    assert!(content.contains("/PdfrsF0 "), "{content}");
+    // /NeedAppearances is forbidden by PDF/A.
+    let refused = fill(&pdf, &[("name", text("AB"))], &viewer());
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+    // Check boxes draw no text: no font needed, in either mode.
+    for options in [FillOptions::default(), viewer()] {
+        assert!(fill(&pdf, &[("agree", state("Yes"))], &options).is_ok());
+    }
+    // The same form without the declaration keeps standard Helvetica.
+    let not_pdfa = {
+        let mut b = text_document(&[""]);
+        let name = b.add("<< /FT /Tx /T (name) /Rect [100 700 300 720] /DA (/Helv 0 Tf 0 g) >>");
+        b.set(
+            1,
+            &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{name} 0 R] >> >>"),
+        );
+        b.build()
+    };
+    let out = fill(&not_pdfa, &[("name", text("AB"))], &FillOptions::default()).unwrap();
+    let (content, _) = appearance_of(&out, b"name");
+    assert!(content.contains("/Helv "), "{content}");
+}
 #[test]
 fn caller_font_for_text_the_field_font_cannot_draw() {
     let pdf = sample_form(false);

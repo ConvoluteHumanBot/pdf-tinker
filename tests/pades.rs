@@ -1392,8 +1392,9 @@ fn pdfa_form(icc: &[u8]) -> Vec<u8> {
 ///   Table 231 requires for a multi-select value) as a value key.
 /// - veraPDF (`--flavour 2b`, with `PDFRS_PDFA_ICC`): `pdfa_form.pdf` (the
 ///   base), `pdfa_filled_test_font.pdf`, `pdfa_certified_filled.pdf` and,
-///   with `PDFRS_PDFA_FONT=<.ttf>`, `pdfa_filled_real_font.pdf` conform;
-///   `pdfa_filled_helvetica.pdf` fails only 6.2.11.4.1 (font not embedded).
+///   with `PDFRS_PDFA_FONT=<.ttf>`, `pdfa_filled_real_font.pdf` conform.
+///   Without a caller font the fill is refused (standard Helvetica is not
+///   embedded), so no non-conforming sample is written.
 #[cfg(feature = "form")]
 #[test]
 fn write_form_samples_for_external_validation() {
@@ -1477,8 +1478,13 @@ fn write_form_samples_for_external_validation() {
     )
     .unwrap();
     std::fs::write(dir.join("pdfa_certified_filled.pdf"), filled).unwrap();
-    let helvetica = form::fill(&doc, &pdfa_values("AB", "BA"), &generate).unwrap();
-    std::fs::write(dir.join("pdfa_filled_helvetica.pdf"), helvetica).unwrap();
+    // Without a caller font, standard Helvetica (not embedded) is refused.
+    let helvetica = form::fill(&doc, &pdfa_values("AB", "BA"), &generate);
+    assert!(
+        matches!(helvetica, Err(Error::FormField { .. })),
+        "{:?}",
+        helvetica.map(|v| v.len())
+    );
     if let Some(path) = std::env::var_os("PDFRS_PDFA_FONT") {
         let font = pdfrs::form::TrueTypeFont::from_file(path).unwrap();
         let mut values = pdfa_values(
