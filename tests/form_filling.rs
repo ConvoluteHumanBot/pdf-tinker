@@ -336,6 +336,32 @@ fn pdfa_documents_need_embedded_fonts() {
     let (content, _) = appearance_of(&out, b"name");
     assert!(content.contains("/Helv "), "{content}");
 }
+
+#[test]
+fn empty_text_needs_no_font() {
+    // Clearing draws no text: no font is needed or written, in a PDF/A
+    // document, with a caller font, or with no usable /DA font at all.
+    let font = form::TrueTypeFont::from_bytes(test_font(0)).unwrap();
+    let no_da = {
+        let mut b = text_document(&[""]);
+        let name = b.add("<< /FT /Tx /T (name) /V (old) /Rect [100 700 300 720] >>");
+        b.set(
+            1,
+            &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{name} 0 R] >> >>"),
+        );
+        b.build()
+    };
+    for pdf in [pdfa_declared_form(), no_da] {
+        for options in [FillOptions::default(), FillOptions::default().with_font(font.clone())] {
+            let out = fill(&pdf, &[("name", FieldValue::None)], &options).unwrap();
+            let (content, dict) = appearance_of(&out, b"name");
+            assert!(!content.contains("Tf"), "{content}");
+            let resources = dict.get("Resources").and_then(|r| r.as_dict()).unwrap();
+            assert!(resources.get("Font").is_none());
+            assert!(!out[pdf.len()..].windows(10).any(|w| w == b"/FontFile2"));
+        }
+    }
+}
 #[test]
 fn caller_font_for_text_the_field_font_cannot_draw() {
     let pdf = sample_form(false);

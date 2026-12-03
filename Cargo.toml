@@ -137,6 +137,10 @@ name = "form_filling"
 required-features = ["form", "sign", "text"]
 
 [[test]]
+name = "form_flattening"
+required-features = ["form", "sign", "text"]
+
+[[test]]
 name = "pades"
 required-features = ["pades", "text"]
 

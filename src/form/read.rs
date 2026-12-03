@@ -77,7 +77,7 @@ pub(super) fn field_type(ft: Option<&[u8]>, flags: FieldFlags) -> Option<FieldTy
 }
 
 /// `/V`: for a signature field, whether it holds a signature.
-fn value<'a>(doc: &Document<'a>, v: Option<&Object<'a>>, field_type: FieldType) -> FieldValue {
+pub(super) fn value<'a>(doc: &Document<'a>, v: Option<&Object<'a>>, field_type: FieldType) -> FieldValue {
     match field_type {
         FieldType::Signature => match v.map(|v| doc.deref(v)) {
             Some(Ok(Object::Dictionary(_))) => FieldValue::Signed,
@@ -206,7 +206,7 @@ pub(super) fn on_state_name<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option
     })
 }
 
-fn rect<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option<Rect> {
+pub(super) fn rect<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option<Rect> {
     let Ok(Object::Array(r)) = doc.deref(widget.get("Rect")?) else {
         return None;
     };

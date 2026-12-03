@@ -278,27 +278,14 @@ fn update<'d, 'a>(
     }
     // The AcroForm as this update leaves it, written once if it changes.
     let mut form = acroform.clone();
-    let mut form_changed = false;
-    if let Some(f) = form.as_mut().filter(|f| f.contains_key("XFA")) {
-        let needs_rendering = catalog.get("NeedsRendering").and_then(|v| doc.deref(v).ok()?.as_bool());
-        if needs_rendering == Some(true) {
-            return Err(Error::Unsupported(
-                "dynamic XFA forms (the catalog's /NeedsRendering is true)",
-            ));
-        }
-        if !options.remove_xfa {
-            return Err(Error::Unsupported(
-                "XFA forms (the AcroForm has /XFA): set FillOptions::remove_xfa to fill the AcroForm fields",
-            ));
-        }
-        if permissions.is_some() {
-            return Err(Error::NotPermitted(
-                "removing the XFA form of a certified document is not an allowed change",
-            ));
-        }
-        f.remove("XFA");
-        form_changed = true;
-    }
+    let mut form_changed = drop_xfa(
+        doc,
+        &catalog,
+        form.as_mut(),
+        options.remove_xfa,
+        permissions.is_some(),
+        "XFA forms (the AcroForm has /XFA): set FillOptions::remove_xfa to fill the AcroForm fields",
+    )?;
     let mut update = IncrementalUpdate::new(doc)?;
     let fields = acroform::fields(doc)?;
     let mut seen = HashSet::new();
@@ -349,6 +336,39 @@ fn update<'d, 'a>(
     Ok(update)
 }
 
+/// Removes the XFA form (`/XFA`) from `form`, the AcroForm as the update
+/// leaves it, if it has one; returns whether it did. Dynamic XFA forms are
+/// always refused; hybrid ones need `remove` (else `refusal`) and an
+/// uncertified document.
+pub(super) fn drop_xfa<'a>(
+    doc: &Document<'a>,
+    catalog: &Dict<'a>,
+    form: Option<&mut Dict<'a>>,
+    remove: bool,
+    certified: bool,
+    refusal: &'static str,
+) -> Result<bool> {
+    let Some(form) = form.filter(|f| f.contains_key("XFA")) else {
+        return Ok(false);
+    };
+    let needs_rendering = catalog.get("NeedsRendering").and_then(|v| doc.deref(v).ok()?.as_bool());
+    if needs_rendering == Some(true) {
+        return Err(Error::Unsupported(
+            "dynamic XFA forms (the catalog's /NeedsRendering is true)",
+        ));
+    }
+    if !remove {
+        return Err(Error::Unsupported(refusal));
+    }
+    if certified {
+        return Err(Error::NotPermitted(
+            "removing the XFA form of a certified document is not an allowed change",
+        ));
+    }
+    form.remove("XFA");
+    Ok(true)
+}
+
 /// Puts `value` in the field. Returns the appearance job of text and choice
 /// fields, whose widgets need a new appearance.
 fn fill_field<'f, 'a>(
@@ -394,7 +414,7 @@ fn fill_field<'f, 'a>(
     }))
 }
 
-fn key(k: &str) -> Name<'static> {
+pub(super) fn key(k: &str) -> Name<'static> {
     Name::new(k.as_bytes().to_vec())
 }
 
@@ -634,7 +654,7 @@ pub(super) fn update_widgets<'a>(
 
 /// Writes the changed AcroForm: the AcroForm object, or the catalog when
 /// the AcroForm is a direct object.
-fn write_acroform<'a>(
+pub(super) fn write_acroform<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
     catalog: &Dict<'a>,
