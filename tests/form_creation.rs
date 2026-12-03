@@ -925,7 +925,8 @@ fn corpus_documents_get_new_fields() {
         );
     }
     eprintln!("corpus: fields added to {added} documents, {refused} refused");
-    assert!(added > 0);
+    // CI has no corpus PDFs (the private ones are gitignored).
+    assert!(pdfs.is_empty() || added > 0);
 }
 
 /// With `PDFRS_CREATE_OUT=<dir>`, writes samples for external checks
