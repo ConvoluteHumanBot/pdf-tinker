@@ -297,6 +297,67 @@ fn seed_value_api() {
     let _: pdfrs::Result<()> = Fixed.check_seed_value(&seed);
 }
 
+#[cfg(feature = "form")]
+#[test]
+fn form_reading_api() {
+    use pdfrs::form::{ChoiceOption, FieldFlags, FieldType, FieldValue, FieldWidget, FormField};
+    assert_send_sync::<FormField>();
+    let _ = |doc: &Document<'_>| -> pdfrs::Result<Vec<FormField>> { doc.form_fields() };
+    let read = |f: &FormField| {
+        let _: (&String, &Option<String>, FieldType, FieldFlags) = (&f.name, &f.alternate_name, f.field_type, f.flags);
+        let _: (&FieldValue, &FieldValue, &Vec<ChoiceOption>, Option<u32>) =
+            (&f.value, &f.default_value, &f.options, f.max_len);
+        let _: &Vec<FieldWidget> = &f.widgets;
+    };
+    let _ = read;
+    fn widget(w: &FieldWidget) -> (Option<usize>, Option<Rect>, Option<&str>, Option<&str>) {
+        (w.page, w.rect, w.on_state.as_deref(), w.state.as_deref())
+    }
+    fn option(o: &ChoiceOption) -> (&str, &str) {
+        (&o.export, &o.display)
+    }
+    let _ = (widget, option);
+    let _ = [
+        FieldType::Text,
+        FieldType::CheckBox,
+        FieldType::RadioButton,
+        FieldType::PushButton,
+        FieldType::ComboBox,
+        FieldType::ListBox,
+        FieldType::Signature,
+    ];
+    let value = |v: FieldValue| match v {
+        FieldValue::None | FieldValue::Signed => 0,
+        FieldValue::Text(s) | FieldValue::State(s) => s.len(),
+        FieldValue::Choices(c) => c.len(),
+        _ => 0,
+    };
+    let _ = value;
+    let flags = [
+        FieldFlags::READ_ONLY,
+        FieldFlags::REQUIRED,
+        FieldFlags::NO_EXPORT,
+        FieldFlags::MULTILINE,
+        FieldFlags::PASSWORD,
+        FieldFlags::NO_TOGGLE_TO_OFF,
+        FieldFlags::RADIO,
+        FieldFlags::PUSHBUTTON,
+        FieldFlags::COMBO,
+        FieldFlags::EDIT,
+        FieldFlags::SORT,
+        FieldFlags::FILE_SELECT,
+        FieldFlags::MULTI_SELECT,
+        FieldFlags::DO_NOT_SPELL_CHECK,
+        FieldFlags::DO_NOT_SCROLL,
+        FieldFlags::COMB,
+        FieldFlags::RICH_TEXT,
+        FieldFlags::RADIOS_IN_UNISON,
+        FieldFlags::COMMIT_ON_SEL_CHANGE,
+    ];
+    let _: u32 = flags[0].bits();
+    assert!(FieldFlags::default().contains(FieldFlags::default()));
+}
+
 #[cfg(feature = "pades")]
 #[test]
 fn trust_validation_api() {

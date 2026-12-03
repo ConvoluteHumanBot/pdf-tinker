@@ -3,6 +3,10 @@
 //! Helvetica or an embedded TrueType font, font embedding, and widget
 //! rotation.
 
+// Until form filling generates appearances (EDITING.md, step 4), a form-only
+// build leaves this module unused.
+#![cfg_attr(not(feature = "sign"), allow(dead_code))]
+
 pub(crate) mod embed;
 pub(crate) mod text;
 pub(crate) mod truetype;

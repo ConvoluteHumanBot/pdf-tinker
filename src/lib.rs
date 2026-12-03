@@ -49,6 +49,8 @@ mod appearance;
 mod document;
 mod error;
 mod filters;
+#[cfg(feature = "form")]
+pub mod form;
 // Font decoding and the content interpreter are only needed by
 // content-based strategies; signing-only builds can leave them out.
 #[cfg(feature = "text")]

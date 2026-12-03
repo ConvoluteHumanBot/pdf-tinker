@@ -1,11 +1,15 @@
 //! The AcroForm field tree and the restrictions signatures put on changing
 //! it (DocMDP, FieldMDP), shared by signing and form filling.
 
+// Until form filling (EDITING.md, steps 3-4) uses the MDP checks, a
+// form-only build leaves them unused.
+#![cfg_attr(not(feature = "sign"), allow(dead_code))]
+
 use std::collections::HashSet;
 
 use crate::document::Document;
 use crate::error::Result;
-use crate::object::{Dict, ObjId, Object};
+use crate::object::{Dict, Name, ObjId, Object};
 
 /// Maximum depth of the AcroForm field tree.
 const MAX_FIELD_DEPTH: usize = 32;
@@ -197,6 +201,11 @@ pub(crate) fn docmdp_permissions(doc: &Document<'_>) -> Result<Option<DocMdpPerm
     Ok(found.into_iter().min_by_key(|p| p.level()))
 }
 
+/// Field attributes a terminal field inherits from its ancestors when it
+/// does not set them itself (ISO 32000-1 Tables 220, 222 and 229, and
+/// `/RV`, Table 222).
+const INHERITABLE: [&str; 8] = ["FT", "Ff", "V", "DV", "DA", "Q", "MaxLen", "RV"];
+
 /// A terminal field.
 pub(crate) struct Field<'a> {
     /// Fully qualified name.
@@ -206,6 +215,15 @@ pub(crate) struct Field<'a> {
     /// Field type, inherited from ancestors if needed.
     pub(crate) field_type: Option<Vec<u8>>,
     pub(crate) dict: Dict<'a>,
+    /// The [`INHERITABLE`] entries of the nearest ancestor that sets each
+    /// (unresolved), whether or not the field sets them too: use
+    /// [`Field::get`].
+    #[cfg_attr(not(feature = "form"), allow(dead_code))]
+    pub(crate) inherited: Dict<'a>,
+    /// The field's kids without `/T`: its widget annotations. Empty when
+    /// the field dictionary is itself the widget (merged).
+    #[cfg_attr(not(feature = "form"), allow(dead_code))]
+    pub(crate) widget_kids: Vec<Object<'a>>,
 }
 
 impl<'a> Field<'a> {
@@ -215,53 +233,57 @@ impl<'a> Field<'a> {
             .get("V")
             .is_some_and(|v| !matches!(doc.deref(v), Ok(Object::Null) | Err(_)))
     }
+
+    /// An entry of the field, or inherited from its ancestors if the entry
+    /// is inheritable.
+    #[cfg_attr(not(feature = "form"), allow(dead_code))]
+    pub(crate) fn get(&self, key: &str) -> Option<&Object<'a>> {
+        self.dict.get(key).or_else(|| self.inherited.get(key))
+    }
 }
 
 /// All fully qualified field names (any type), used to keep new names unique.
 pub(crate) fn field_names(doc: &Document<'_>) -> Result<Vec<String>> {
     let mut names = Vec::new();
-    walk_fields(doc, &mut |name, _, _, _| names.push(name.to_owned()))?;
+    walk_fields(doc, &mut |field| names.push(field.name))?;
     Ok(names)
 }
 
 /// The first terminal field with this fully qualified name.
 pub(crate) fn find_field<'a>(doc: &Document<'a>, name: &str) -> Result<Option<Field<'a>>> {
     let mut found = None;
-    walk_fields(doc, &mut |n, field_type, dict, id| {
-        if found.is_none() && n == name {
-            found = Some(Field {
-                name: n.to_owned(),
-                id,
-                field_type: field_type.map(<[u8]>::to_vec),
-                dict: dict.clone(),
-            });
+    walk_fields(doc, &mut |field| {
+        if found.is_none() && field.name == name {
+            found = Some(field);
         }
     })?;
     Ok(found)
 }
 
+/// Every terminal field, in the order of the field tree.
+#[cfg(feature = "form")]
+pub(crate) fn fields<'a>(doc: &Document<'a>) -> Result<Vec<Field<'a>>> {
+    let mut fields = Vec::new();
+    walk_fields(doc, &mut |field| fields.push(field))?;
+    Ok(fields)
+}
+
 /// Every terminal signature field (`/FT /Sig`, possibly inherited).
 pub(crate) fn signature_fields<'a>(doc: &Document<'a>) -> Result<Vec<Field<'a>>> {
     let mut fields = Vec::new();
-    walk_fields(doc, &mut |name, field_type, dict, id| {
-        if field_type == Some(&b"Sig"[..]) {
-            fields.push(Field {
-                name: name.to_owned(),
-                id,
-                field_type: field_type.map(<[u8]>::to_vec),
-                dict: dict.clone(),
-            });
+    walk_fields(doc, &mut |field| {
+        if field.field_type.as_deref() == Some(&b"Sig"[..]) {
+            fields.push(field);
         }
     })?;
     Ok(fields)
 }
 
-/// Callback receiving a terminal field: full name, field type, dictionary
-/// and its object id (if indirect).
-type FieldVisitor<'v, 'a> = dyn FnMut(&str, Option<&[u8]>, &Dict<'a>, Option<ObjId>) + 'v;
+/// Callback receiving each terminal field.
+type FieldVisitor<'v, 'a> = dyn FnMut(Field<'a>) + 'v;
 
-/// Visits every terminal field of the AcroForm with its full name and
-/// (inherited) field type.
+/// Visits every terminal field of the AcroForm with its full name,
+/// (inherited) field type and inherited attributes.
 fn walk_fields<'a>(doc: &Document<'a>, visit: &mut FieldVisitor<'_, 'a>) -> Result<()> {
     let catalog = doc.catalog()?;
     let Some(acroform) = catalog.get("AcroForm").and_then(|a| doc.resolve_dict(a).ok()) else {
@@ -271,10 +293,13 @@ fn walk_fields<'a>(doc: &Document<'a>, visit: &mut FieldVisitor<'_, 'a>) -> Resu
         return Ok(());
     };
     let mut visited: HashSet<ObjId> = HashSet::new();
-    // (field reference, parent full name, inherited field type, depth)
-    let mut stack: Vec<(Object<'a>, String, Option<Vec<u8>>, usize)> =
-        fields.into_iter().rev().map(|f| (f, String::new(), None, 0)).collect();
-    while let Some((obj, parent, inherited_type, depth)) = stack.pop() {
+    // (field reference, parent full name, inherited entries, depth)
+    let mut stack: Vec<(Object<'a>, String, Dict<'a>, usize)> = fields
+        .into_iter()
+        .rev()
+        .map(|f| (f, String::new(), Dict::new(), 0))
+        .collect();
+    while let Some((obj, parent, inherited, depth)) = stack.pop() {
         if depth > MAX_FIELD_DEPTH {
             continue;
         }
@@ -293,22 +318,38 @@ fn walk_fields<'a>(doc: &Document<'a>, visit: &mut FieldVisitor<'_, 'a>) -> Resu
             (Some(p), false) => format!("{parent}.{p}"),
             (None, _) => parent.clone(),
         };
-        let field_type = dict.get_name("FT").map(<[u8]>::to_vec).or(inherited_type);
+        let field_type = dict
+            .get_name("FT")
+            .or_else(|| inherited.get_name("FT"))
+            .map(<[u8]>::to_vec);
         // Kids that have their own /T are child fields; kids without /T are
         // just widgets of this field.
         let kids: Vec<Object<'a>> = match dict.get("Kids").map(|k| doc.deref(k)) {
             Some(Ok(Object::Array(kids))) => kids,
             _ => Vec::new(),
         };
-        let child_fields: Vec<Object<'a>> = kids
+        let (child_fields, widget_kids): (Vec<Object<'a>>, Vec<Object<'a>>) = kids
             .into_iter()
-            .filter(|k| doc.resolve_dict(k).is_ok_and(|d| d.contains_key("T")))
-            .collect();
+            .partition(|k| doc.resolve_dict(k).is_ok_and(|d| d.contains_key("T")));
         if child_fields.is_empty() {
-            visit(&name, field_type.as_deref(), &dict, obj.as_reference());
+            visit(Field {
+                name,
+                id: obj.as_reference(),
+                field_type,
+                dict,
+                inherited,
+                widget_kids,
+            });
         } else {
+            // What this field sets overrides what its ancestors set.
+            let mut passed = inherited;
+            for key in INHERITABLE {
+                if let Some(value) = dict.get(key) {
+                    passed.insert(Name::new(key.as_bytes().to_vec()), value.clone());
+                }
+            }
             for kid in child_fields.into_iter().rev() {
-                stack.push((kid, name.clone(), field_type.clone(), depth + 1));
+                stack.push((kid, name.clone(), passed.clone(), depth + 1));
             }
         }
     }

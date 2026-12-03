@@ -65,11 +65,15 @@ All settled with the maintainer on 2026-12-03.
   - `src/acroform.rs` (same gating): field-tree walk (`Field`, `find_field`, `field_names`, `signature_fields`), `DocMdpPermissions` + `docmdp_permissions`, FieldMDP (`is_locked`, `lock_params`, `field_lock`, `lock_permissions`).
   - `sign/` keeps `Appearance`, `JpegImage`, `build`/`shape` and `Shared`, `SignatureInfo`/`Coverage`/`signatures`, `is_pdf_2`. Public API unchanged: `sign::TrueTypeFont` and `sign::DocMdpPermissions` are re-exports.
   - Checks: clippy clean (all features, default, no default features); rustdoc clean; all tests pass (all features, corpus with private documents included). Order-insensitive text comparison of the old and new code: the only differences are the `too_long` parameter, re-exports, imports and test-module headers.
-  - Known: `--no-default-features --features form` has dead-code warnings until `src/form/` uses `acroform`/`appearance`; to be clean before merge (the sign-only lock helpers get `#[cfg(feature = "sign")]`).
-- [ ] Step 2: field reader (`Document::form_fields`).
+- [x] **Step 2, field reader, 2026-12-03.** `Document::form_fields()` (feature `form`, `src/form/`): every terminal field in field-tree order with fully qualified name, `/TU`, `FieldType` (Text, CheckBox, RadioButton, PushButton, ComboBox, ListBox, Signature; unknown or missing `/FT` skipped), `FieldFlags` (`/Ff`, named constants + `contains`/`bits`), `FieldValue` (None, Text, State, Choices, Signed) for `/V` and `/DV`, `/Opt` as `ChoiceOption` (export, display), `/MaxLen`, and widgets (`page`, `rect`, button `on_state` from `/AP /N` or `/D`, `/AS`).
+  - Shared walk (`acroform::walk_fields`) now hands each terminal field its inherited `/FT /Ff /V /DV /DA /Q /MaxLen /RV` (nearest ancestor wins, `Field::get`) and its widget kids; signing sees the same `name`/`id`/`field_type`/`dict` as before.
+  - Values read leniently (names and strings accepted for each other; text values in streams decoded). Widget pages: `/P` if it is a page, else the pages' `/Annots`, both indexes built once per call and only when needed.
+  - Tests: `tests/forms.rs` (`sample_form` in `tests/common/mod.rs`, classic and compressed: every type, inheritance, widgets without `/P`, stream value, unknown/missing types, a self-referencing kid; signed vs unsigned signature field; UTF-16 and `#xx` names; values never reach text extraction); robustness seed + `form_fields` on every mutation; `tests/api.rs::form_reading_api`.
+  - **Corpus (14 private PDFs) against pypdf `get_fields`, counts only:** 145 terminal fields in 10 documents (Text 112, CheckBox 18, RadioButton 6, Signature 6, PushButton 2, ComboBox 1); same field names in every document (0 only-pdfrs, 0 only-pypdf); values equal on all 137 comparable fields (signature and push buttons excluded). No XFA, no `/NeedAppearances`, no comb or rich-text fields; 4 multiline text fields; 8 fields with several widgets; 5 signed signatures, no `/Perms`. Re-run: `corpus_form_fields_read` with `PDFRS_FORMS_OUT=<dir>`, then compare the TSVs with a local script; never print them.
+  - Dead code: the walk's form-only parts are `allow(dead_code)` without `form`; `acroform.rs` and `appearance/` are `allow(dead_code)` without `sign` until steps 3–4 use them (remove then). Clippy clean in all five combinations (all, default, none, `form` only, `sign` only).
 - [ ] Step 3: filling (values, `/AS`, `/MaxLen`, choice `/I`), MDP checks, incremental update.
 - [ ] Step 4: generated appearances (text, comb, multiline, choice).
-- [ ] Step 5: reset; XFA handling; pyHanko/pypdf/MuPDF/veraPDF checks; corpus survey.
+- [ ] Step 5: reset; XFA handling; pyHanko/pypdf/MuPDF/veraPDF checks.
 
 ## Shared files touched
 
@@ -83,6 +87,11 @@ Every change outside this feature's own module(s), so the main session can merge
 - `src/sign/prepare.rs`, `src/sign/seed.rs`: `read::` → `acroform::` for the moved items.
 - `src/sign/truetype.rs` → `src/appearance/truetype.rs`.
 - `THIRD_PARTY_NOTICES.md`: Helvetica widths now credited in `src/appearance/text.rs`.
+- `Cargo.toml`: `[[test]] forms` (required features `form`, `sign`, `text`).
+- `src/lib.rs`: `pub mod form;` under `#[cfg(feature = "form")]`.
+- `tests/common/mod.rs`: `sample_form(compressed)`.
+- `tests/api.rs`: `form_reading_api` (cfg `form`).
+- `tests/robustness.rs`: `sample_form` seed; `form_fields` in `exercise` (cfg `form`).
 
 ## Proposed text for CLAUDE.md and README.md
 
@@ -92,4 +101,7 @@ Written here when the work is ready to merge; the main session folds it in.
 - **CLAUDE.md, Architecture tree:** add
   - `acroform.rs` (feature `sign` or `form`): AcroForm field-tree walk, DocMDP/FieldMDP reading, shared by signing and form filling;
   - `appearance/` (feature `sign` or `form`): appearance-stream building blocks shared by signing and form filling: `text.rs` (Helvetica widths, word wrap, automatic size), `truetype.rs` (TrueTypeFont: own sfnt reader + subsetter, separate from the stable font/), `embed.rs` (Type0/CIDFontType2 embedding for PDF/A);
-  - in the `sign/` entry: `appearance.rs` keeps the visible-signature layout (caller's text + JPEG, rotation); `truetype.rs` is gone (moved); `read.rs` keeps `Document::signatures` and coverage.
+  - `form/` (feature `form`, not default): `mod.rs` public types (`FormField`, `FieldType`, `FieldValue`, `FieldFlags`, `ChoiceOption`, `FieldWidget`) and `Document::form_fields`; `read.rs` reading (inherited attributes, lenient values, widget pages);
+  - in the `sign/` entry (unchanged wording otherwise): `appearance.rs` keeps the visible-signature layout (caller's text + JPEG, rotation); `truetype.rs` is gone (moved); `read.rs` keeps `Document::signatures` and coverage.
+- **README, features:** "Form fields (feature `form`, opt-in): `Document::form_fields` lists every field with its name, type, value, default, options, flags and widgets. Values are read as stored: form JavaScript is never run. Filling: in progress."
+- **CLAUDE.md, Parallel work:** "A feature branch opens a pull request to `main` only when it refactors or touches shared files, so the other branches get synced; work confined to its own module stays on the branch until then." (maintainer, 2026-12-03)
