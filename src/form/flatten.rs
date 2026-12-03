@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use super::appearance::{self, Generated, Job, Shown};
 use super::fill::{drop_xfa, key, write_acroform};
 use super::read;
+use super::structure::{Marking, Role, Structure};
 use super::{FieldFlags, FieldType, FieldValue};
 use crate::acroform::{self, Field};
 use crate::appearance::pdfa::pdfa_part;
@@ -99,9 +100,18 @@ impl FlattenOptions {
 /// they cover are kept), but validators report that the pages changed after
 /// signing.
 ///
-/// Not updated: the structure tree of tagged documents (its references to
-/// the removed widgets remain) and widgets with the NoRotate flag on rotated
-/// pages (drawn as on an unrotated page).
+/// Tagged documents keep their logical structure (ISO 32000-1 14.7): a
+/// widget's structure element (found through its `/StructParent`) now
+/// holds the drawing as marked content (`/Form <</MCID n>> BDC … EMC`,
+/// mapped in the page's parent-tree entry) instead of the widget, with the
+/// `/PrintField` attributes of a non-interactive field (`/Role`, and
+/// `/Checked` for buttons). Drawings of widgets without a structure element
+/// are artifacts. A widget drawn as nothing leaves its element, and an
+/// element left empty leaves its parent, as with [`remove`]. The parent
+/// tree, when it changes, is rewritten as one flat node.
+///
+/// Not handled: widgets with the NoRotate flag on rotated pages (drawn as on
+/// an unrotated page).
 pub fn flatten(doc: &Document<'_>, names: &[&str], options: &FlattenOptions) -> Result<Vec<u8>> {
     run(doc, Selection::Only(names), true, options, false)
 }
@@ -130,7 +140,9 @@ pub fn flatten_all_except_appended(doc: &Document<'_>, keep: &[&str], options: &
 
 /// Removes form fields and their widgets without drawing anything: what
 /// they showed disappears from the pages. Names, refusals and output as for
-/// [`flatten`] ([`FlattenOptions::font`] is not used).
+/// [`flatten`] ([`FlattenOptions::font`] is not used). In tagged documents
+/// the widgets leave their structure elements and the parent tree; an
+/// element left empty leaves its parent.
 pub fn remove(doc: &Document<'_>, names: &[&str], options: &FlattenOptions) -> Result<Vec<u8>> {
     run(doc, Selection::Only(names), false, options, false)
 }
@@ -263,11 +275,16 @@ fn update<'d, 'a>(
         flatten,
         gone: &gone_widgets,
         generated: &generated,
+        roles: &roles(doc, &selected),
         copies: HashMap::new(),
         opening: None,
+        structure: Structure::load(doc),
     };
     for page in doc.pages() {
         pages.update_page(doc, &mut update, &page?)?;
+    }
+    if let Some(structure) = pages.structure.take() {
+        structure.write(&mut update);
     }
 
     // The field tree without the fields, and the calculation order.
@@ -450,6 +467,45 @@ fn regenerate<'a>(
     Ok(generated)
 }
 
+/// The `/PrintField` role of each widget of the fields (for the structure
+/// elements of flattened widgets).
+fn roles<'a>(doc: &Document<'a>, selected: &[&Field<'a>]) -> HashMap<ObjId, Role> {
+    let mut roles = HashMap::new();
+    for &field in selected {
+        let flags = read::flags(doc, field);
+        let field_type = read::field_type(field.field_type.as_deref(), flags);
+        for (id, widget) in read::widgets(doc, field) {
+            let on = || {
+                let state = widget.get("AS").and_then(|s| doc.deref(s).ok());
+                Some(state.as_ref().and_then(Object::as_name).is_some_and(|s| s != b"Off"))
+            };
+            let role = match field_type {
+                Some(FieldType::Text | FieldType::ComboBox | FieldType::ListBox) => Role {
+                    role: "tv",
+                    checked: None,
+                },
+                Some(FieldType::CheckBox) => Role {
+                    role: "cb",
+                    checked: on(),
+                },
+                Some(FieldType::RadioButton) => Role {
+                    role: "rb",
+                    checked: on(),
+                },
+                Some(FieldType::PushButton) => Role {
+                    role: "pb",
+                    checked: None,
+                },
+                _ => continue,
+            };
+            if let Some(id) = id {
+                roles.insert(id, role);
+            }
+        }
+    }
+    roles
+}
+
 /// What a text or choice field shows now, from its current value.
 fn shown_now<'a>(doc: &Document<'a>, field: &Field<'a>, field_type: FieldType, flags: FieldFlags) -> Shown {
     let values = match read::value(doc, field.get("V"), field_type) {
@@ -568,10 +624,14 @@ struct Pages<'g, 'a> {
     gone: &'g HashSet<ObjId>,
     /// Generated appearances, by widget.
     generated: &'g HashMap<ObjId, Generated<'a>>,
+    /// The `/PrintField` role of each widget.
+    roles: &'g HashMap<ObjId, Role>,
     /// Appearance streams copied to add `/Subtype /Form`, by original.
     copies: HashMap<ObjId, ObjId>,
     /// The shared `q` content stream opening flattened pages.
     opening: Option<ObjId>,
+    /// The structure tree of a tagged document.
+    structure: Option<Structure<'a>>,
 }
 
 impl<'a> Pages<'_, 'a> {
@@ -603,9 +663,13 @@ impl<'a> Pages<'_, 'a> {
                 page_changed = true;
             }
         }
+        let widgets: Vec<ObjId> = left.iter().filter_map(Object::as_reference).collect();
         if self.flatten {
-            let widgets: Vec<ObjId> = left.iter().filter_map(Object::as_reference).collect();
             page_changed |= self.draw(doc, update, page, &widgets, &mut dict);
+        } else {
+            for &id in &widgets {
+                self.unstructure(doc, id);
+            }
         }
         if page_changed {
             update.set(page_id, Object::Dictionary(dict));
@@ -639,22 +703,19 @@ impl<'a> Pages<'_, 'a> {
             let Ok(widget) = doc.resolve_dict(&Object::Reference(id)) else {
                 continue;
             };
-            let flags = widget.get("F").and_then(|f| doc.deref(f).ok()?.as_i64()).unwrap_or(0);
-            let Some(rect) = read::rect(doc, &widget).filter(|_| flags & NOT_SHOWN == 0) else {
-                continue;
-            };
-            let (stream, appearance) = match self.generated.get(&id) {
-                Some((stream, dict)) => (*stream, dict.clone()),
-                None => match normal_appearance(doc, &widget) {
-                    Some((stream, s)) => (self.form_xobject(update, stream, &s), s.dict),
-                    None => continue,
-                },
-            };
-            let Some(m) = placement(doc, &appearance, rect) else {
+            let Some((stream, m)) = self.appearance(doc, update, id, &widget) else {
+                // Nothing to draw: for the structure, as if removed.
+                self.unstructure(doc, id);
                 continue;
             };
             let xobject = fresh_name(&xobjects, "PdfrsFm", &mut next_x);
             xobjects.insert(Name::new(xobject.clone().into_bytes()), Object::Reference(stream));
+            let marking = match self.structure.as_mut() {
+                Some(s) => s.flattened(doc, page, dict, id, &widget, self.roles.get(&id).copied()),
+                None => Marking::Untagged,
+            };
+            let (open, close) = marking.operators();
+            content.push_str(&String::from_utf8_lossy(&open));
             let oc = widget.get("OC").cloned();
             if let Some(oc) = oc.clone() {
                 let property = fresh_name(&properties, "PdfrsOC", &mut next_p);
@@ -667,6 +728,7 @@ impl<'a> Pages<'_, 'a> {
             if oc.is_some() {
                 content.push_str("EMC\n");
             }
+            content.push_str(close);
             drawn = true;
         }
         if !drawn {
@@ -694,6 +756,35 @@ impl<'a> Pages<'_, 'a> {
         parts.push(Object::Reference(closing));
         dict.insert(key("Contents"), Object::Array(parts));
         true
+    }
+
+    /// The form XObject to draw for a shown widget and the matrix placing
+    /// it; `None` for a hidden widget or one without a usable appearance.
+    fn appearance(
+        &mut self,
+        doc: &Document<'a>,
+        update: &mut IncrementalUpdate<'_, 'a>,
+        id: ObjId,
+        widget: &Dict<'a>,
+    ) -> Option<(ObjId, [f64; 6])> {
+        let flags = widget.get("F").and_then(|f| doc.deref(f).ok()?.as_i64()).unwrap_or(0);
+        let rect = read::rect(doc, widget).filter(|_| flags & NOT_SHOWN == 0)?;
+        let (stream, appearance) = match self.generated.get(&id) {
+            Some((stream, dict)) => (*stream, dict.clone()),
+            None => {
+                let (stream, s) = normal_appearance(doc, widget)?;
+                placement(doc, &s.dict, rect)?;
+                (self.form_xobject(update, stream, &s), s.dict)
+            }
+        };
+        Some((stream, placement(doc, &appearance, rect)?))
+    }
+
+    /// The widget leaves the structure tree (removed, or drawn as nothing).
+    fn unstructure(&mut self, doc: &Document<'a>, id: ObjId) {
+        if let (Some(structure), Ok(widget)) = (self.structure.as_mut(), doc.resolve_dict(&Object::Reference(id))) {
+            structure.removed(doc, id, &widget);
+        }
     }
 
     /// The appearance stream as a form XObject: itself, or a copy with
