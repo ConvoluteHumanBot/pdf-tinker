@@ -1,7 +1,7 @@
 //! Interactive forms (AcroForm): reading fields ([`Document::form_fields`]),
 //! filling them ([`fill`]), resetting them to their defaults ([`reset`]),
-//! flattening them into the page content ([`flatten`],
-//! [`flatten_all_except`]) and removing them ([`remove`]).
+//! adding new ones ([`add_fields`]), flattening them into the page content
+//! ([`flatten`], [`flatten_all_except`]) and removing them ([`remove`]).
 //!
 //! A separate strategy, like text extraction and signing: parsing a
 //! [`Document`] never reads the form, and the functions here read only the
@@ -14,12 +14,14 @@
 //! form's XFA part can be removed when filling ([`FillOptions::remove_xfa`]).
 
 mod appearance;
+mod create;
 mod fill;
 mod flatten;
 mod read;
 mod structure;
 
 pub use crate::appearance::truetype::TrueTypeFont;
+pub use create::{AddOptions, Alignment, ButtonStyle, Color, NewField, NewWidget, add_fields, add_fields_appended};
 pub use fill::{AppearanceMode, FillOptions, fill, fill_appended, reset, reset_appended};
 pub use flatten::{
     FlattenOptions, flatten, flatten_all_except, flatten_all_except_appended, flatten_appended, remove, remove_appended,
@@ -129,6 +131,21 @@ impl FieldFlags {
     /// Whether every flag set in `other` is set.
     pub fn contains(self, other: FieldFlags) -> bool {
         self.0 & other.0 == other.0
+    }
+}
+
+impl std::ops::BitOr for FieldFlags {
+    type Output = FieldFlags;
+
+    /// The flags set in either.
+    fn bitor(self, other: FieldFlags) -> FieldFlags {
+        FieldFlags(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOrAssign for FieldFlags {
+    fn bitor_assign(&mut self, other: FieldFlags) {
+        self.0 |= other.0;
     }
 }
 

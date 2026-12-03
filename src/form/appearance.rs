@@ -7,9 +7,10 @@
 //! draw the text, else the caller's TrueType font. Text that does not fit is
 //! refused, never cut, as for visible signatures (list boxes scroll).
 
-use super::{FieldFlags, FieldType, read};
+use super::{ButtonStyle, FieldFlags, FieldType, read};
 use crate::acroform::Field;
 use crate::appearance::embed::{EmbeddedFont, embed_font};
+use crate::appearance::pdfa::Conformance;
 use crate::appearance::text::{self, Glyph, HELVETICA_METRICS, LEADING, Metrics, block_height, wrap};
 use crate::appearance::truetype::TrueTypeFont;
 use crate::appearance::{key, normalize_rotation};
@@ -96,7 +97,7 @@ fn parse_da(da: &[u8]) -> Da {
 }
 
 /// A number for a content stream: at most four decimals, no trailing zeros.
-fn num(v: f64) -> String {
+pub(super) fn num(v: f64) -> String {
     let v = if v.is_finite() { v } else { 0.0 };
     let s = format!("{v:.4}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
@@ -257,7 +258,7 @@ fn field_font<'a>(doc: &Document<'a>, dr_fonts: Option<&Dict<'a>>, font_name: &[
 }
 
 /// A widget's box and decoration.
-struct Look {
+pub(super) struct Look {
     /// The box as displayed (width and height swapped for 90/270).
     w: f64,
     h: f64,
@@ -267,7 +268,7 @@ struct Look {
     border: Option<(Vec<f64>, f64, Vec<u8>)>,
 }
 
-fn look<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option<Look> {
+pub(super) fn look<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option<Look> {
     let Ok(Object::Array(r)) = doc.deref(widget.get("Rect")?) else {
         return None;
     };
@@ -315,7 +316,7 @@ fn look<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option<Look> {
     })
 }
 
-fn colour_op(c: &[f64], stroke: bool) -> String {
+pub(super) fn colour_op(c: &[f64], stroke: bool) -> String {
     let op = match (c.len(), stroke) {
         (1, false) => "g",
         (1, true) => "G",
@@ -509,9 +510,9 @@ pub(super) fn generate<'a>(
     acroform: Option<&Dict<'a>>,
     jobs: Vec<Job<'_, 'a>>,
     caller_font: Option<&TrueTypeFont>,
-    pdfa: bool,
+    required: Option<Conformance>,
 ) -> Result<()> {
-    for (job, streams) in generate_streams(doc, update, acroform, jobs, caller_font, pdfa)? {
+    for (job, streams) in generate_streams(doc, update, acroform, jobs, caller_font, required)? {
         let mut dict = job.dict;
         super::fill::update_widgets(doc, update, job.field, &mut dict, |i, widget| {
             let Some(Some((id, _))) = streams.get(i) else {
@@ -539,7 +540,7 @@ pub(super) fn generate_streams<'f, 'a>(
     acroform: Option<&Dict<'a>>,
     jobs: Vec<Job<'f, 'a>>,
     caller_font: Option<&TrueTypeFont>,
-    pdfa: bool,
+    required: Option<Conformance>,
 ) -> Result<Vec<(Job<'f, 'a>, Vec<Option<Generated<'a>>>)>> {
     let dr_fonts = acroform
         .and_then(|a| a.get("DR"))
@@ -565,9 +566,10 @@ pub(super) fn generate_streams<'f, 'a>(
             .as_ref()
             .and_then(|n| field_font(doc, dr_fonts.as_ref(), n))
             .filter(|f| f.covers(&text));
-        // With a caller font, or in a PDF/A document, nothing is drawn with
-        // a font that is not embedded (ISO 19005-2 6.2.11.4.1).
-        let embedded_only = caller_font.is_some() || pdfa;
+        // With a caller font, or in a PDF/A or PDF/UA document, nothing is
+        // drawn with a font that is not embedded (ISO 19005-2 6.2.11.4.1,
+        // ISO 14289-1 7.21.4.1).
+        let embedded_only = caller_font.is_some() || required.is_some();
         let not_embedded = own
             .as_ref()
             .is_some_and(|f| !matches!(f, FieldFont::WinAnsi { embedded: true, .. }));
@@ -585,9 +587,14 @@ pub(super) fn generate_streams<'f, 'a>(
             (own, None) => {
                 return Err(Error::FormField {
                     field: job.field.name.clone(),
-                    reason: match own {
-                        Some(_) => "PDF/A needs embedded fonts and the field's font is not: set FillOptions::font",
-                        None => "the field's font cannot draw this text: set FillOptions::font",
+                    reason: match (own, required) {
+                        (Some(_), Some(Conformance::PdfUa)) => {
+                            "PDF/UA needs embedded fonts and the field's font is not: set a font (with_font)"
+                        }
+                        (Some(_), _) => {
+                            "PDF/A needs embedded fonts and the field's font is not: set a font (with_font)"
+                        }
+                        (None, _) => "the field's font cannot draw this text: set a font (with_font)",
                     },
                 });
             }
@@ -712,31 +719,7 @@ fn stream<'a>(
         reason: "the text does not fit in the field",
     })?;
 
-    let mut content = String::new();
-    if let Some(bg) = &look.background {
-        content.push_str(&format!("{} 0 0 {} {} re f\n", colour_op(bg, false), num(w), num(h)));
-    }
-    if let Some((bc, bw, style)) = &look.border {
-        content.push_str(&format!("{} {} w\n", colour_op(bc, true), num(*bw)));
-        let half = bw / 2.0;
-        match &style[..] {
-            b"U" => content.push_str(&format!("0 {} m {} {} l S\n", num(half), num(w), num(half))),
-            b"D" => content.push_str(&format!(
-                "[3] 0 d {} {} {} {} re S [] 0 d\n",
-                num(half),
-                num(half),
-                num(w - bw),
-                num(h - bw)
-            )),
-            _ => content.push_str(&format!(
-                "{} {} {} {} re S\n",
-                num(half),
-                num(half),
-                num(w - bw),
-                num(h - bw)
-            )),
-        }
-    }
+    let mut content = decoration(look);
     content.push_str(&format!(
         "/Tx BMC\nq\n{} {} {} {} re W n\n",
         num(area.x),
@@ -793,6 +776,137 @@ fn stream<'a>(
         fonts.insert(crate::object::Name::new(font_name), resource);
         resources.insert(key("Font"), Object::Dictionary(fonts));
     }
+    Ok(form_xobject(look, resources, bytes))
+}
+
+/// The background and border of a widget (`/MK /BG`, `/MK /BC`, `/BS`).
+pub(super) fn decoration(look: &Look) -> String {
+    let (w, h) = (look.w, look.h);
+    let mut content = String::new();
+    if let Some(bg) = &look.background {
+        content.push_str(&format!("{} 0 0 {} {} re f\n", colour_op(bg, false), num(w), num(h)));
+    }
+    if let Some((bc, bw, style)) = &look.border {
+        content.push_str(&format!("{} {} w\n", colour_op(bc, true), num(*bw)));
+        let half = bw / 2.0;
+        match &style[..] {
+            b"U" => content.push_str(&format!("0 {} m {} {} l S\n", num(half), num(w), num(half))),
+            b"D" => content.push_str(&format!(
+                "[3] 0 d {} {} {} {} re S [] 0 d\n",
+                num(half),
+                num(half),
+                num(w - bw),
+                num(h - bw)
+            )),
+            _ => content.push_str(&format!(
+                "{} {} {} {} re S\n",
+                num(half),
+                num(half),
+                num(w - bw),
+                num(h - bw)
+            )),
+        }
+    }
+    content
+}
+
+/// A circle path (four Bézier curves) around (`cx`, `cy`).
+fn circle(cx: f64, cy: f64, r: f64) -> String {
+    let k = 0.5523 * r;
+    let p = |x: f64, y: f64| format!("{} {}", num(x), num(y));
+    format!(
+        "{} m\n{} {} {} c\n{} {} {} c\n{} {} {} c\n{} {} {} c\nh\n",
+        p(cx + r, cy),
+        p(cx + r, cy + k),
+        p(cx + k, cy + r),
+        p(cx, cy + r),
+        p(cx - k, cy + r),
+        p(cx - r, cy + k),
+        p(cx - r, cy),
+        p(cx - r, cy - k),
+        p(cx - k, cy - r),
+        p(cx, cy - r),
+        p(cx + k, cy - r),
+        p(cx + r, cy - k),
+        p(cx + r, cy)
+    )
+}
+
+/// The on and off appearances of a new check box or radio button widget:
+/// the background and border (round for radio buttons), and, when on, the
+/// mark in `colour`, drawn as paths so that no font is needed.
+pub(super) fn button_appearances<'a>(look: &Look, style: ButtonStyle, colour: &[f64], round: bool) -> [Object<'a>; 2] {
+    let (w, h) = (look.w, look.h);
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let side = w.min(h);
+    let mut off = String::new();
+    if round {
+        let bw = look.border.as_ref().map_or(0.0, |(_, bw, _)| *bw);
+        let r = side / 2.0 - bw / 2.0;
+        if let Some(bg) = &look.background {
+            off.push_str(&format!("{}\n{}f\n", colour_op(bg, false), circle(cx, cy, side / 2.0)));
+        }
+        if let Some((bc, bw, _)) = &look.border {
+            off.push_str(&format!(
+                "{} {} w\n{}S\n",
+                colour_op(bc, true),
+                num(*bw),
+                circle(cx, cy, r)
+            ));
+        }
+    } else {
+        off = decoration(look);
+    }
+    // The mark fills the middle 60% of the largest centred square.
+    let m = side * 0.6;
+    let fill = colour_op(colour, false);
+    let stroke = colour_op(colour, true);
+    let line = num(m * 0.12);
+    let p = |x: f64, y: f64| format!("{} {}", num(cx + x * m), num(cy + y * m));
+    let mark = match style {
+        ButtonStyle::Check => format!(
+            "{stroke} {line} w 1 J 1 j\n{} m {} l {} l S\n",
+            p(-0.4, 0.0),
+            p(-0.12, -0.32),
+            p(0.42, 0.34)
+        ),
+        ButtonStyle::Cross => format!(
+            "{stroke} {line} w 1 J\n{} m {} l S\n{} m {} l S\n",
+            p(-0.36, -0.36),
+            p(0.36, 0.36),
+            p(-0.36, 0.36),
+            p(0.36, -0.36)
+        ),
+        ButtonStyle::Circle => format!("{fill}\n{}f\n", circle(cx, cy, m * 0.3)),
+        ButtonStyle::Square => format!(
+            "{fill}\n{} {} {} {} re f\n",
+            num(cx - m * 0.3),
+            num(cy - m * 0.3),
+            num(m * 0.6),
+            num(m * 0.6)
+        ),
+        ButtonStyle::Diamond => format!(
+            "{fill}\n{} m {} l {} l {} l h f\n",
+            p(0.0, 0.4),
+            p(0.4, 0.0),
+            p(0.0, -0.4),
+            p(-0.4, 0.0)
+        ),
+    };
+    let on = format!("{off}q\n{mark}Q\n");
+    [on, off].map(|content| form_xobject(look, Dict::new(), content.into_bytes()))
+}
+
+/// The appearance of a new signature field's widget: its background and
+/// border only.
+pub(super) fn plain_appearance<'a>(look: &Look) -> Object<'a> {
+    form_xobject(look, Dict::new(), decoration(look).into_bytes())
+}
+
+/// The appearance stream of a widget: a form XObject over its box, turned
+/// for its `/MK /R`.
+pub(super) fn form_xobject<'a>(look: &Look, resources: Dict<'a>, bytes: Vec<u8>) -> Object<'a> {
+    let (w, h) = (look.w, look.h);
     let mut dict = Dict::new();
     dict.insert(key("Type"), name("XObject"));
     dict.insert(key("Subtype"), name("Form"));
@@ -810,7 +924,7 @@ fn stream<'a>(
         dict.insert(key("Matrix"), Object::Array(m.map(Object::Real).to_vec()));
     }
     dict.insert(key("Resources"), Object::Dictionary(resources));
-    Ok(Object::Stream(Stream::new(dict, bytes)))
+    Object::Stream(Stream::new(dict, bytes))
 }
 
 #[cfg(test)]

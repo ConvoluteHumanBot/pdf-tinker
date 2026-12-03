@@ -394,6 +394,82 @@ fn form_filling_api() {
 
 #[cfg(feature = "form")]
 #[test]
+fn form_creation_api() {
+    use pdfrs::Rect;
+    use pdfrs::form::{
+        self, AddOptions, Alignment, ButtonStyle, ChoiceOption, Color, FieldFlags, FieldType, FieldValue, NewField,
+        NewWidget,
+    };
+    type Op = fn(&Document<'_>, &[NewField], &AddOptions) -> pdfrs::Result<Vec<u8>>;
+    let _: [Op; 2] = [form::add_fields, form::add_fields_appended];
+    let r = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let widget = NewWidget::new(0, r).with_on_state("On").with_rotation(90);
+    let _: (usize, Rect, Option<String>, Option<i32>) =
+        (widget.page, widget.rect, widget.on_state.clone(), widget.rotation);
+    let field = NewField::text("t", 0, r)
+        .with_widget(widget)
+        .with_button(0, r, "x")
+        .with_value(FieldValue::None)
+        .with_default_value(FieldValue::None)
+        .with_flags(FieldFlags::MULTILINE | FieldFlags::READ_ONLY)
+        .with_max_len(3)
+        .with_tooltip("tip")
+        .with_font_size(0.0)
+        .with_text_color(Color::Gray(0.0))
+        .with_alignment(Alignment::Center)
+        .with_border(Color::Rgb(0.0, 0.0, 0.0), 1.0)
+        .with_background(Color::Cmyk(0.0, 0.0, 0.0, 0.0))
+        .with_style(ButtonStyle::Check);
+    let _: (
+        &String,
+        FieldType,
+        &Vec<NewWidget>,
+        &FieldValue,
+        &FieldValue,
+        FieldFlags,
+    ) = (
+        &field.name,
+        field.field_type,
+        &field.widgets,
+        &field.value,
+        &field.default_value,
+        field.flags,
+    );
+    let _: (&Vec<ChoiceOption>, Option<u32>, &Option<String>, f64, Color, Alignment) = (
+        &field.options,
+        field.max_len,
+        &field.tooltip,
+        field.font_size,
+        field.text_color,
+        field.alignment,
+    );
+    let _: (Option<(Color, f64)>, Option<Color>, Option<ButtonStyle>) = (field.border, field.background, field.style);
+    let options = [ChoiceOption::new("e", "d")];
+    let _ = [
+        NewField::check_box("c", 0, r),
+        NewField::radio_buttons("r"),
+        NewField::combo_box("c", 0, r, options.clone()),
+        NewField::list_box("l", 0, r, options),
+        NewField::signature("s", 0, r),
+    ];
+    let _ = [
+        ButtonStyle::Circle,
+        ButtonStyle::Cross,
+        ButtonStyle::Square,
+        ButtonStyle::Diamond,
+    ];
+    let _ = [Alignment::Left, Alignment::Right];
+    let mut flags = FieldFlags::default();
+    flags |= FieldFlags::REQUIRED;
+    let add = AddOptions::default().with_remove_xfa(true);
+    let _: (bool, Option<form::TrueTypeFont>) = (add.remove_xfa, add.font.clone());
+    let _ = |bytes: Vec<u8>| -> pdfrs::Result<AddOptions> {
+        Ok(AddOptions::default().with_font(form::TrueTypeFont::from_bytes(bytes)?))
+    };
+}
+
+#[cfg(feature = "form")]
+#[test]
 fn form_flattening_api() {
     use pdfrs::form::{self, FlattenOptions};
     type Op = fn(&Document<'_>, &[&str], &FlattenOptions) -> pdfrs::Result<Vec<u8>>;

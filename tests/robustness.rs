@@ -23,6 +23,23 @@ impl Rng {
     }
 }
 
+/// New fields of every type, some below the sample form's fields.
+#[cfg(feature = "form")]
+fn new_fields() -> Vec<pdfrs::form::NewField> {
+    use pdfrs::form::{ChoiceOption, FieldValue, NewField};
+    let r = |y: f64| pdfrs::Rect::new(100.0, y, 200.0, y + 20.0);
+    vec![
+        NewField::text("address.zip", 0, r(100.0)).with_value(FieldValue::Text("1".into())),
+        NewField::text("new.text", 0, r(130.0)),
+        NewField::check_box("new.check", 0, r(160.0)).with_value(FieldValue::State("Yes".into())),
+        NewField::radio_buttons("radio")
+            .with_button(0, r(190.0), "a")
+            .with_button(0, r(220.0), "b"),
+        NewField::list_box("list", 0, r(250.0), [ChoiceOption::new("a", "A")]),
+        NewField::signature("signature", 0, r(280.0)),
+    ]
+}
+
 /// Parses and extracts everything, ignoring errors: only panics fail.
 fn exercise(data: &[u8]) {
     let options = ParseOptions::default().with_max_decoded_stream_size(1 << 22);
@@ -56,6 +73,7 @@ fn exercise(data: &[u8]) {
             // the damaged document; a reset touches every field.
             let generate = FillOptions::default().with_remove_xfa(true);
             let flatten = pdfrs::form::FlattenOptions::default().with_remove_xfa(true);
+            let add = pdfrs::form::AddOptions::default().with_remove_xfa(true);
             let results = [
                 pdfrs::form::fill(&doc, &[("Name", FieldValue::Text("x".into()))], &generate),
                 pdfrs::form::reset(&doc, None, &generate),
@@ -67,6 +85,9 @@ fn exercise(data: &[u8]) {
                 pdfrs::form::flatten(&doc, &["address"], &flatten),
                 pdfrs::form::remove(&doc, &["Name", "address.city"], &flatten),
                 pdfrs::form::remove(&doc, &["name", "check"], &flatten),
+                // Adding fields walks the field tree, /DR, /Annots and the
+                // structure tree.
+                pdfrs::form::add_fields(&doc, &new_fields(), &add),
             ];
             for result in results.into_iter().flatten() {
                 let reread = Document::parse(&result).expect("filled output parses");

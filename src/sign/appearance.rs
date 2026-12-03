@@ -4,7 +4,7 @@
 //! shared with form filling ([`crate::appearance`]).
 
 use crate::appearance::embed::{EmbeddedFont, embed_font};
-use crate::appearance::pdfa::pdfa_part;
+use crate::appearance::pdfa::{Conformance, embedded_fonts_required};
 use crate::appearance::text::{Glyph, HELVETICA_METRICS, LEADING, Metrics, block_height, fit_text, helvetica_glyph};
 use crate::appearance::truetype::TrueTypeFont;
 use crate::appearance::{key, normalize_rotation};
@@ -43,14 +43,15 @@ pub struct Appearance {
     pub text: String,
     /// The font of the text. Default: `None`, Helvetica, one of the
     /// standard fonts every viewer has, so it is not embedded: small, but
-    /// limited to WinAnsiEncoding and not allowed by PDF/A. In a document
-    /// that declares PDF/A (`pdfaid:part` in its XMP metadata), text without
+    /// limited to WinAnsiEncoding and not allowed by PDF/A or PDF/UA. In a
+    /// document that declares PDF/A or PDF/UA (`pdfaid:part` or
+    /// `pdfuaid:part` in its XMP metadata), text without
     /// a font is an [`Error::InvalidInput`]: pdfrs bundles no font program,
     /// so it never writes a non-conforming appearance.
     ///
     /// A [`TrueTypeFont`] is embedded (only the glyphs used, when its
     /// license allows) in the form PDF/A requires: use one for documents
-    /// that must stay PDF/A, or for text beyond Western European
+    /// that must stay PDF/A or PDF/UA, or for text beyond Western European
     /// languages.
     pub font: Option<TrueTypeFont>,
     /// Font size in points. `None` (default): the largest size from 4 to
@@ -203,21 +204,21 @@ impl JpegImage {
 }
 
 /// What the appearances of one signature share: the image and the embedded
-/// font, each written to the update once, and whether the document is
-/// PDF/A.
+/// font, each written to the update once, and whether the document
+/// requires embedded fonts (PDF/A, PDF/UA).
 #[derive(Default)]
 pub(crate) struct Shared {
     image: Option<ObjId>,
     font: Option<EmbeddedFont>,
-    /// The document declares PDF/A: text needs an embedded font.
-    pdfa: bool,
+    /// The standard the document declares that needs embedded fonts.
+    required: Option<Conformance>,
 }
 
 impl Shared {
     /// The shared state for a signature on `doc`.
     pub(crate) fn for_document(doc: &Document<'_>) -> Self {
         Shared {
-            pdfa: pdfa_part(doc).is_some(),
+            required: embedded_fonts_required(doc),
             ..Shared::default()
         }
     }
@@ -372,12 +373,21 @@ fn shape<'a>(
 ) -> Result<Shaped> {
     let lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     let Some(font) = &appearance.font else {
-        // Helvetica is not embedded: PDF/A forbids it (ISO 19005-2
-        // 6.2.11.4.1), and pdfrs bundles no font program to embed instead.
-        if shared.pdfa {
-            return Err(Error::InvalidInput(
-                "PDF/A needs embedded fonts: set Appearance::font for the appearance text",
-            ));
+        // Helvetica is not embedded: PDF/A and PDF/UA forbid it (ISO 19005-2
+        // 6.2.11.4.1, ISO 14289-1 7.21.4.1), and pdfrs bundles no font
+        // program to embed instead.
+        match shared.required {
+            Some(Conformance::PdfA) => {
+                return Err(Error::InvalidInput(
+                    "PDF/A needs embedded fonts: set Appearance::font for the appearance text",
+                ));
+            }
+            Some(Conformance::PdfUa) => {
+                return Err(Error::InvalidInput(
+                    "PDF/UA needs embedded fonts: set Appearance::font for the appearance text",
+                ));
+            }
+            None => {}
         }
         let mut helvetica = Dict::new();
         helvetica.insert(key("Type"), name("Font"));

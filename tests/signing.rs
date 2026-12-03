@@ -666,7 +666,29 @@ fn pdfa_documents_need_an_embedded_appearance_font() {
     }
     // Without the declaration, Helvetica as before.
     let plain = pdfa(false);
-    sign::sign(&Document::parse(&plain).unwrap(), &visible(helvetica), &fake_signature).unwrap();
+    sign::sign(
+        &Document::parse(&plain).unwrap(),
+        &visible(helvetica.clone()),
+        &fake_signature,
+    )
+    .unwrap();
+
+    // PDF/UA requires embedded fonts too (ISO 14289-1 7.21.4.1).
+    let mut b = text_document(&["BT /F1 12 Tf 72 720 Td (Contract text) Tj ET"]);
+    let metadata = pdfua_metadata(&mut b);
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /Metadata {metadata} 0 R >>"),
+    );
+    let pdfua = b.build();
+    let doc = Document::parse(&pdfua).unwrap();
+    let err = sign::sign(&doc, &visible(helvetica.clone()), &fake_signature).unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(m) if m.contains("PDF/UA")), "{err:?}");
+    let font = sign::TrueTypeFont::from_bytes(test_font(0)).unwrap();
+    let embedded = sign::Appearance::default().with_font(font).with_text("AB");
+    for opts in [visible(embedded), options().with_appearance(helvetica)] {
+        sign::sign(&doc, &opts, &fake_signature).unwrap();
+    }
 }
 fn existing(name: &str) -> SignOptions {
     options().with_create_field(false).with_field_name(name)

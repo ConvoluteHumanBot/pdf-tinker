@@ -12,7 +12,7 @@ use super::appearance::{self, Job, Shown};
 use super::read;
 use super::{FieldFlags, FieldType, FieldValue, FormField};
 use crate::acroform::{self, DocMdpPermissions, Field};
-use crate::appearance::pdfa::pdfa_part;
+use crate::appearance::pdfa::{embedded_fonts_required, pdfa_part};
 use crate::appearance::truetype::TrueTypeFont;
 use crate::document::Document;
 use crate::error::{Error, Result};
@@ -37,8 +37,8 @@ pub enum AppearanceMode {
     /// - Without, the field's font (`/DA`) when pdfrs can use it: a simple
     ///   font with WinAnsiEncoding and widths that is not a subset, or
     ///   standard Helvetica or Courier (not embedded).
-    /// - In a PDF/A document (`pdfaid:part` in its XMP metadata), only
-    ///   embedded fonts: a field font that is not embedded needs
+    /// - In a PDF/A or PDF/UA document (`pdfaid:part` or `pdfuaid:part` in
+    ///   its XMP metadata), only embedded fonts: a field font that is not embedded needs
     ///   [`FillOptions::font`].
     ///
     /// Text no available font can draw (characters outside WinAnsiEncoding,
@@ -75,8 +75,8 @@ pub struct FillOptions {
     /// [`AppearanceMode::Generate`].
     pub appearances: AppearanceMode,
     /// The font for generated appearances (see [`AppearanceMode::Generate`]),
-    /// needed for text the field's font cannot draw and, in PDF/A documents,
-    /// for fields whose font is not embedded. Embedded once, as a subset when
+    /// needed for text the field's font cannot draw and, in PDF/A and PDF/UA
+    /// documents, for fields whose font is not embedded. Embedded once, as a subset when
     /// its license allows, in the form PDF/A requires. Default: none.
     pub font: Option<TrueTypeFont>,
     /// Whether read-only fields ([`FieldFlags::READ_ONLY`]) may be filled.
@@ -310,8 +310,15 @@ fn update<'d, 'a>(
     if !jobs.is_empty() {
         match options.appearances {
             AppearanceMode::Generate => {
-                let pdfa = pdfa_part(doc).is_some();
-                appearance::generate(doc, &mut update, acroform.as_ref(), jobs, options.font.as_ref(), pdfa)?;
+                let required = embedded_fonts_required(doc);
+                appearance::generate(
+                    doc,
+                    &mut update,
+                    acroform.as_ref(),
+                    jobs,
+                    options.font.as_ref(),
+                    required,
+                )?;
             }
             AppearanceMode::NeedAppearances => {
                 if pdfa_part(doc).is_some() {
@@ -428,7 +435,7 @@ fn clear<'a>(field: &Field<'a>, dict: &mut Dict<'a>, k: &str, empty: Object<'a>)
     }
 }
 
-fn set_text<'a>(
+pub(super) fn set_text<'a>(
     doc: &Document<'a>,
     field: &Field<'a>,
     dict: &mut Dict<'a>,
@@ -462,7 +469,7 @@ fn set_text<'a>(
     Ok(Shown::Text(shown))
 }
 
-fn set_choices<'a>(
+pub(super) fn set_choices<'a>(
     doc: &Document<'a>,
     field: &Field<'a>,
     dict: &mut Dict<'a>,

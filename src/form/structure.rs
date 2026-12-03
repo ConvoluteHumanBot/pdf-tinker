@@ -10,7 +10,9 @@
 //! and 14.8.5.6), and the page's parent-tree array maps the new MCID to
 //! it. Removing a widget (or flattening one that draws nothing) drops the
 //! reference, and an element left empty leaves its parent. Drawings of
-//! widgets without a structure element are marked as artifacts.
+//! widgets without a structure element are marked as artifacts. New widgets
+//! (`form::add_fields`) get a `/Form` element holding their object
+//! reference, at the end of the document element.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -297,6 +299,68 @@ impl<'a> Structure<'a> {
         true
     }
 
+    /// Records a new widget: a new `/Form` element holding its object
+    /// reference, as the last kid of the document element (the root's only
+    /// kid, else the root), and its parent-tree entry. Returns the widget's
+    /// `/StructParent` key.
+    pub(super) fn added(
+        &mut self,
+        doc: &Document<'a>,
+        update: &mut IncrementalUpdate<'_, 'a>,
+        page_id: ObjId,
+        widget_id: ObjId,
+    ) -> Option<i64> {
+        let key = self.next_key;
+        let next_key = key.checked_add(1)?;
+        let parent = self.document_element(doc);
+        let parent_dict = match parent {
+            Some(id) => Some(self.element(doc, id)?),
+            None => None,
+        };
+        let element_id = update.allocate();
+        let mut objr = Dict::new();
+        objr.insert(key_name("Type"), name("OBJR"));
+        objr.insert(key_name("Obj"), Object::Reference(widget_id));
+        objr.insert(key_name("Pg"), Object::Reference(page_id));
+        let mut element = Dict::new();
+        element.insert(key_name("Type"), name("StructElem"));
+        element.insert(key_name("S"), name("Form"));
+        element.insert(key_name("P"), Object::Reference(parent.unwrap_or(self.root_id)));
+        element.insert(key_name("Pg"), Object::Reference(page_id));
+        element.insert(key_name("K"), Object::Dictionary(objr));
+        self.elements.insert(element_id, element);
+        match (parent, parent_dict) {
+            (Some(parent_id), Some(mut parent)) => {
+                append_kid(doc, &mut parent, element_id);
+                self.elements.insert(parent_id, parent);
+            }
+            _ => {
+                append_kid(doc, &mut self.root, element_id);
+                self.root_changed = true;
+            }
+        }
+        self.next_key = next_key;
+        self.tree.insert(key, Object::Reference(element_id));
+        self.tree_changed = true;
+        self.root
+            .insert(key_name("ParentTreeNextKey"), Object::Integer(self.next_key));
+        self.root_changed = true;
+        Some(key)
+    }
+
+    /// The root's only kid when it is a structure element (normally
+    /// `/Document`), as new elements' parent.
+    fn document_element(&self, doc: &Document<'a>) -> Option<ObjId> {
+        let only = match self.root.get("K").map(|k| (k.clone(), doc.deref(k))) {
+            Some((_, Ok(Object::Array(items)))) if items.len() == 1 => items.into_iter().next()?,
+            Some((Object::Reference(id), Ok(Object::Dictionary(_)))) => Object::Reference(id),
+            _ => return None,
+        };
+        let id = only.as_reference()?;
+        let element = self.element(doc, id)?;
+        element.get_name("S").is_some().then_some(id)
+    }
+
     /// Writes what changed: elements, parent-tree arrays, the parent tree
     /// (as one flat `/Nums` node in place of its root) and the root.
     pub(super) fn write(mut self, update: &mut IncrementalUpdate<'_, 'a>) {
@@ -415,6 +479,20 @@ fn remove_kid<'a>(doc: &Document<'a>, element: &mut Dict<'a>, id: ObjId) {
         }
         1 => element.insert(key_name("K"), kept.into_iter().next().unwrap_or(Object::Null)),
         _ => element.insert(key_name("K"), Object::Array(kept)),
+    }
+}
+
+/// Adds the kid `id` at the end of an element's (or the root's) `/K`.
+fn append_kid<'a>(doc: &Document<'a>, element: &mut Dict<'a>, id: ObjId) {
+    let mut items = match element.get("K").map(|k| (k.clone(), doc.deref(k))) {
+        None => Vec::new(),
+        Some((_, Ok(Object::Array(items)))) => items,
+        Some((k, _)) => vec![k],
+    };
+    items.push(Object::Reference(id));
+    match items.len() {
+        1 => element.insert(key_name("K"), items.remove(0)),
+        _ => element.insert(key_name("K"), Object::Array(items)),
     }
 }
 
