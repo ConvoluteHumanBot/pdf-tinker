@@ -76,6 +76,12 @@ src/
 │                     signing and form filling: text.rs (Helvetica widths, word wrap, automatic size),
 │                     truetype.rs (TrueTypeFont: own sfnt reader + subsetter, separate from the stable
 │                     font/), embed.rs (Type0/CIDFontType2 embedding for PDF/A), mod.rs (rotation)
+├── form/             (feature `form`, not default) mod.rs: public types (FormField, FieldType, FieldValue,
+│                     FieldFlags, ChoiceOption, FieldWidget) + Document::form_fields; read.rs: reading
+│                     (inherited attributes, lenient values, widget pages); fill.rs: form::fill /
+│                     fill_appended, FillOptions, AppearanceMode (incremental update, DocMDP/FieldMDP);
+│                     appearance.rs: generated text/choice appearances (/DA font from /DR or standard 14,
+│                     caller TrueTypeFont fallback, comb/multiline/list layouts, /MK look)
 └── sign/             (feature `sign`) prepare.rs: field/widget/Sig dict with /Contents placeholder and
                       /ByteRange, certification (DocMDP), DocTimeStamp; PreparedSignature borrows the
                       original bytes and owns only the new revision; appearance.rs: visible-signature
@@ -149,6 +155,7 @@ As of 2026-12-01 the maintainer has marked **text extraction** (`text::TextExtra
 
 - **`main` is the integration branch.** Its session (in `pdfrs/`) has the overall scope: it merges feature branches, runs the full checks, and is the only one that edits this file and `README.md`.
 - **One feature = one branch = one worktree** in the parent folder: branch `<task>` in `../pdfrs-<task>`, created with `git worktree add ../pdfrs-<task> -b <task>`. Each worktree gets its own Claude session, so no two sessions ever write to the same working copy.
+- **Pull requests only for shared changes** (maintainer, 2026-12-03): a feature branch opens a pull request to `main` only when it refactors or touches shared files, so the other branches get synced. Work confined to its own module stays on the branch until then. The main session merges the PR locally (merge commit), runs the full checks, folds in the task file's proposed text, and pushes; pushing marks the PR merged and closes it.
 - **Each branch tracks its work in `<TASK>.md`** at the repo root (e.g. `EDITING.md`). The main session writes the initial brief; from then on only that branch edits it: decisions, progress, files touched outside its area, and the text proposed for this file and the README (folded in by the main session at merge).
 - **Shared files** (`Cargo.toml`, `src/lib.rs`, `src/error.rs`, `tests/api.rs`, `tests/common/mod.rs`): change them only as much as the feature needs and list every such change in the task file, so merges stay predictable. Moving code between modules, or touching the stable components, needs the maintainer's OK first.
 - **Private corpus:** `tests/corpus/private/` is gitignored, so a new worktree doesn't have it; the main session copies it in. The corpus test in a worktree must still see all private documents (otherwise "extraction unchanged" isn't checked).
@@ -235,7 +242,11 @@ Next (see the README roadmap):
   - **pyHanko comparison** (`PDFRS_TRUST_OUT=<dir> cargo test --features pades --test trust write_samples`, trust `root.pem`): the classic validator with hard-fail revocation and the DSS agrees on every sample (expired signer and expired TSA when checked at the timestamp time). On the revoked samples its full validation fails on the TSA's unrelated OCSP response; its `verify_crl` alone agrees with pdfrs. Its AdES-LTA mode reports INDETERMINATE on every sample because it doesn't pick up the TSA's revocation data from the DSS (not pursued).
 - [ ] Later: RSASSA-PSS, PKCS#12; trust: policy processing, indirect/delta CRLs, more name-constraint forms.
 - [x] PDF 2.0 single-widget rule (maintainer's decision, 2026-12-02): ISO 32000-2 12.7.5.5 says signature fields "shall never refer to more than one annotation" (new in 2.0, absent from ISO 32000-1 12.7.4.5). `additional_widgets` on a new field is `InvalidInput` when `read::is_pdf_2` (header version, or a later catalog `/Version`); PDF 1.x keeps the feature. Existing multi-widget fields made by the form author are still filled as they are.
-- [ ] AcroForm editing: in progress on branch `editing`, see `EDITING.md` (decisions settled 2026-12-03: feature `form`, not default; forms are a separate strategy). Step 1 merged (PR #1): shared code moved to `appearance/` and `acroform.rs`, signing unchanged. Until `src/form/` uses it, a `form`-only build has dead-code warnings.
+- [ ] AcroForm editing: in progress on branch `editing`, see `EDITING.md` for the decisions and details (settled 2026-12-03: feature `form`, not default; forms are a separate strategy).
+  - **Step 1 merged (PR #1):** shared code moved to `appearance/` and `acroform.rs`, signing unchanged.
+  - **Steps 2–4 merged (PR #2):** `Document::form_fields`; `form::fill` / `fill_appended` (incremental update, DocMDP P = 1 and FieldMDP locks refused, read-only only with `FillOptions::with_fill_read_only`, XFA refused); generated appearances (`AppearanceMode::Generate`, default) with the `/DA` font or a caller `TrueTypeFont`. Text that doesn't fit is refused, never cut: the same rule as visible signatures (if it ever changes, it changes for both). New `Error::FormField`. Clippy is clean in five combinations (all, default, none, `form` only, `sign` only).
+  - **Corpus:** field names and values agree with pypdf on all 145 fields; filling keeps the original bytes and the extracted text. One private document is refused with generated appearances (two fields too small for their fixed `/DA` size).
+  - **Next (step 5):** reset, XFA option, pyHanko/veraPDF checks.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 

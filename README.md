@@ -13,6 +13,7 @@ Most PDF libraries load the whole document into an object tree before doing anyt
 | Text extraction *(stable)* | page tree, content streams, fonts, form XObjects | images, form fields, annotations, a full object tree |
 | Text location / search *(stable)* | same as text extraction, plus glyph geometry | anything else |
 | Signing in append mode, PAdES B-B to B-LTA *(available)* | trailer, catalog, AcroForm, target page | page contents, a full object tree |
+| Form reading and filling *(available, feature `form`)* | trailer, catalog, AcroForm field tree, field and widget dictionaries (pages only to place widgets) | page contents, a full object tree |
 | Editing *(planned)* | everything: a full, owned object model | n/a |
 
 Design principles:
@@ -73,6 +74,21 @@ for (info, report) in pdfrs::Document::parse(&signed)?.validate_signatures(&cont
 
 Without `pades`, any backend can plug in through the `sign::Signer` trait (or `prepare` + `embed` for remote signing).
 
+Reading and filling form fields (feature `form`):
+
+```rust
+use pdfrs::form::{self, FieldValue, FillOptions};
+
+for field in doc.form_fields()? {
+    println!("{} ({:?}) = {:?}", field.name, field.field_type, field.value);
+}
+let values = [
+    ("applicant.name", FieldValue::Text("Ada Lovelace".into())),
+    ("agree", FieldValue::State("Yes".into())),
+];
+let filled = form::fill(&doc, &values, &FillOptions::default())?;   // original bytes + one new revision
+```
+
 From the command line:
 
 ```sh
@@ -90,6 +106,7 @@ cargo run --release --features pades --example verify -- file.pdf --trust roots.
 |---|---|---|---|
 | `text` | ✅ | text extraction, location and search | none |
 | `sign` | ✅ | incremental signing structure, signature reading, appearances, certification | none |
+| `form` | | form fields: reading, filling as an incremental update, generated appearances | none |
 | `pades` | | CMS/PAdES signing, verification, RFC 3161 timestamps, LTV | pure-Rust RustCrypto crates |
 | `pkcs11` | | signing keys on HSMs and smart cards | `cryptoki` (loads the vendor module at runtime) |
 
@@ -187,6 +204,23 @@ cargo run --release --features pades --example verify -- file.pdf --trust roots.
 
 RSA signing uses the `rsa` crate, which is not hardened against timing side channels (RUSTSEC-2023-0071). For keys on shared machines, prefer ECDSA keys or a PKCS#11 token.
 
+### Forms
+
+Feature `form`, off by default. Forms are a separate strategy: parsing a document never reads the form, and text extraction never sees field values.
+
+| Feature | Status |
+|---|---|
+| Reading fields (`Document::form_fields`): fully qualified name, alternate name, type (text, check box, radio button, push button, combo box, list box, signature), flags, value and default value, options with export values, `/MaxLen`, widgets with page, rectangle and on-state; inherited attributes resolved | ✅ |
+| Filling (`form::fill`, `form::fill_appended`): text (with `/MaxLen`, multiline only where allowed), check boxes and radio buttons (on-state or export value), combo boxes (including editable ones) and list boxes (multi-select updates `/I`); clearing a value. Written as one incremental update: the original bytes are untouched and only the filled fields, and widgets whose state or appearance changes, are rewritten | ✅ |
+| Signed and certified documents: certification P = 1 and fields locked by an earlier signature are refused (`Error::NotPermitted`); with P = 2/3 earlier signatures keep covering their own revision | ✅ |
+| Generated appearances (default) for text, combo and list fields: the field's `/DA` font when it can draw the text (a usable `/DR` font, or Helvetica/Courier), otherwise a caller-supplied TrueType font (`FillOptions::with_font`), embedded as a subset; single-line with automatic size and alignment, multiline with word wrap, comb, password, list rows with the selection highlighted; background, border and rotation from `/MK`. Text that does not fit is an error, never cut. `AppearanceMode::NeedAppearances` leaves appearances to the viewer instead | ✅ |
+| Read-only fields: refused unless `FillOptions::with_fill_read_only(true)` | ✅ |
+| Form JavaScript, calculated fields (`/CO`) and formatting actions (`/AA`) | 🚫 never run: the caller passes the final, formatted values |
+| Reset to default values; documents with XFA (refused for now: `Error::Unsupported`) | 🚧 in progress |
+| Flattening, adding and removing fields, writing rich text (`/RV`) | ❌ |
+
+**Checked against:** on the 145 fields of the real-world test corpus, pypdf lists the same field names and reads the same values. Filling the text fields and check boxes there (126 with generated appearances) keeps the original bytes, needs no repair and leaves the extracted text unchanged. One document is refused with generated appearances because two of its fields are too small for any text at their fixed font size; it fills with `NeedAppearances`. pypdf and PyMuPDF read back every filled value, and MuPDF renders the generated appearances as expected.
+
 ## Stability
 
 Text extraction (`pdfrs::text`: `TextExtractor`, `Document::extract_text`) and text location/search (`page_glyphs`, `search`, `search_page`, `Document::search`) are **stable**: their scope is complete for now and changes to them are deliberate.
@@ -228,7 +262,7 @@ The next milestones, roughly in order:
 3. ~~**Text location / search API.**~~ Done: `page_glyphs`, `search` / `search_page` with per-line rectangles. Text extraction and search are now **stable**; their refinements are listed under [Known limits](#known-limits-of-the-stable-components).
 4. **Encryption.** Standard security handler (RC4, AES-128/256) behind a `crypto` feature with external crypto crates.
 5. ~~**Incremental signing.**~~ Done: PAdES B-B to B-LTA, verification, timestamps, LTV, appearances, certification, PKCS#11. Efficiency work done: exact signature size, appended output without copying the original. Certificate trust validation done (caller roots, RFC 5280 paths, OCSP/CRL offline or through a pluggable fetcher, ETSI EN 319 102-1 time model). *Next:* RSASSA-PSS, PKCS#12.
-6. **Editing.** An owned, mutable object model and a writer (full rewrite and incremental save).
+6. **Editing.** Form filling is available (feature `form`: reading, filling, generated appearances); reset and XFA handling are in progress. *Planned:* an owned, mutable object model and a writer (full rewrite and incremental save).
 7. **Performance work.** Memory-mapped input, benchmarks, SIMD in hot loops if profiling justifies it, parallel page extraction.
 8. **Rendering** (long term). Another `ContentSink` on top of the same interpreter.
 
@@ -282,13 +316,16 @@ src/
 ├── font/                 encodings, glyph list, CMaps, standard-14 metrics, embedded font programs
 ├── text/                 text extraction + location/search strategy
 ├── write/                object serialization, incremental updates
+├── acroform.rs           field-tree walk, DocMDP/FieldMDP permissions (shared by signing and forms)
+├── appearance/           appearance building blocks: text layout, TrueType subsetting and embedding
+├── form/                 form strategy: reading fields, filling, generated appearances
 └── sign/                 signing strategy (prepare/embed, Signer trait), signature reading
 ```
 
 Layers depend only on the layers below them:
 
 ```text
-strategies   text::TextExtractor   (future: signing, editing, search, rendering)
+strategies   text::TextExtractor, search, sign, form   (future: editing, rendering)
 content      ContentParser + Interpreter  ->  ContentSink events
 document     Document::resolve / page / decode_stream (lazy, cached object streams)
 xref         object number -> byte offset / object stream slot
