@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Guidance for Claude Code (and humans) working on this repository. `README.md` is the user-facing overview; this file is about **how to work on the code** and **where things stand**.
+Guidance for Claude Code (and humans) working on this repository. `README.md` is the user-facing overview; this file is about **how to work on the code** and **where things stand** on `main`. Work in progress on feature branches is tracked in one `<TASK>.md` per branch (see "Parallel work").
 
 ## Project in one paragraph
 
@@ -41,7 +41,7 @@ wsl.exe -d Ubuntu-26.04 --cd <repo> -- bash scripts/wsl-test.sh test --all-featu
 wsl.exe -d Ubuntu-26.04 --cd <repo> -- bash scripts/wsl-test.sh clippy --all-targets --all-features -- -D warnings
 ```
 
-WSL has `build-essential` (installed by the maintainer on 2026-12-01), so the script builds natively for glibc. The musl/rust-lld fallback only remains for machines without a C toolchain. Build output goes to `~/pdfrs-target`. Do not suggest turning Smart App Control off: that cannot be undone without reinstalling Windows. SoftHSM2 is not installed locally, so the PKCS#11 end-to-end test skips; CI installs it.
+WSL has `build-essential` (installed by the maintainer on 2026-12-01), so the script builds natively for glibc. The musl/rust-lld fallback only remains for machines without a C toolchain. Build output goes to `~/pdfrs-target` for the main checkout and `~/pdfrs-target-<folder>` for each worktree, so parallel builds don't block each other. Do not suggest turning Smart App Control off: that cannot be undone without reinstalling Windows. SoftHSM2 is not installed locally, so the PKCS#11 end-to-end test skips; CI installs it.
 
 ## Architecture
 
@@ -139,6 +139,22 @@ As of 2026-12-01 the maintainer has marked **text extraction** (`text::TextExtra
 - **API changes** need `tests/api.rs` updates and are breaking changes (checked by `cargo semver-checks`).
 - **Keep the known-limits list current**: README section, plus the summary below.
 
+## Parallel work (feature branches)
+
+- **`main` is the integration branch.** Its session (in `pdfrs/`) has the overall scope: it merges feature branches, runs the full checks, and is the only one that edits this file and `README.md`.
+- **One feature = one branch = one worktree** in the parent folder: branch `<task>` in `../pdfrs-<task>`, created with `git worktree add ../pdfrs-<task> -b <task>`. Each worktree gets its own Claude session, so no two sessions ever write to the same working copy.
+- **Each branch tracks its work in `<TASK>.md`** at the repo root (e.g. `EDITING.md`). The main session writes the initial brief; from then on only that branch edits it: decisions, progress, files touched outside its area, and the text proposed for this file and the README (folded in by the main session at merge).
+- **Shared files** (`Cargo.toml`, `src/lib.rs`, `src/error.rs`, `tests/api.rs`, `tests/common/mod.rs`): change them only as much as the feature needs and list every such change in the task file, so merges stay predictable. Moving code between modules, or touching the stable components, needs the maintainer's OK first.
+- **Private corpus:** `tests/corpus/private/` is gitignored, so a new worktree doesn't have it; the main session copies it in. The corpus test in a worktree must still see all private documents (otherwise "extraction unchanged" isn't checked).
+- **WSL from a worktree:** `wsl.exe -d Ubuntu-26.04 --cd /mnt/c/Users/andxor/github/pdfrs-<task> -- bash scripts/wsl-test.sh ...`.
+- **Rules every session follows** (Claude's per-folder memory doesn't carry across worktrees, so they are written here): never `std::env::set_var` in tests; follow ISO 32000 and the other specs even where a validator's defaults are stricter; external tools (pyHanko, MuPDF, pypdf, veraPDF, OpenPDF) are only called, never copied from; never print the text or personal data of private PDFs, summarise instead; commit and push only when the maintainer asks; merging into `main` happens only from the main session.
+
+Active branches:
+
+| Branch | Worktree | Task file | Scope |
+|---|---|---|---|
+| `editing` | `../pdfrs-editing` | `EDITING.md` | AcroForm editing (filling form fields) |
+
 ## Status (work in progress)
 
 Done (v0.1, all tests green):
@@ -213,6 +229,7 @@ Next (see the README roadmap):
   - **pyHanko comparison** (`PDFRS_TRUST_OUT=<dir> cargo test --features pades --test trust write_samples`, trust `root.pem`): the classic validator with hard-fail revocation and the DSS agrees on every sample (expired signer and expired TSA when checked at the timestamp time). On the revoked samples its full validation fails on the TSA's unrelated OCSP response; its `verify_crl` alone agrees with pdfrs. Its AdES-LTA mode reports INDETERMINATE on every sample because it doesn't pick up the TSA's revocation data from the DSS (not pursued).
 - [ ] Later: RSASSA-PSS, PKCS#12; trust: policy processing, indirect/delta CRLs, more name-constraint forms.
 - [x] PDF 2.0 single-widget rule (maintainer's decision, 2026-12-02): ISO 32000-2 12.7.5.5 says signature fields "shall never refer to more than one annotation" (new in 2.0, absent from ISO 32000-1 12.7.4.5). `additional_widgets` on a new field is `InvalidInput` when `read::is_pdf_2` (header version, or a later catalog `/Version`); PDF 1.x keeps the feature. Existing multi-widget fields made by the form author are still filled as they are.
+- [ ] AcroForm editing: in progress on branch `editing`, see `EDITING.md`
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
@@ -226,4 +243,4 @@ Known limits of the stable components (future work, full list in README):
 
 1. **Content-based:** create a module (behind a Cargo feature), implement `content::ContentSink`, and drive it with `content::Interpreter` like `text::TextExtractor::collect` does.
 2. **Structural** (e.g. signing): use `Document::trailer`, `catalog`, `resolve` and `resolve_dict`. Do not walk or materialise unrelated objects.
-3. Add focused tests plus at least one robustness seed, update `tests/api.rs` for new public items, and update the status lists in this file and in `README.md`.
+3. Add focused tests plus at least one robustness seed, update `tests/api.rs` for new public items, and update the status lists in this file and in `README.md` (on a feature branch: write them in the task file; the main session folds them in at merge).
