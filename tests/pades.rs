@@ -1249,6 +1249,83 @@ fn write_samples_for_external_validation() {
     ));
     let policy = pades::sign(&Document::parse(&form).unwrap(), &into_sig(), &signer(false)).unwrap();
     std::fs::write(dir.join("seed_policy.pdf"), &policy).unwrap();
+
+    // PDF/A-2b (for veraPDF), with `PDFRS_PDFA_ICC=<sRGB ICC profile>` for
+    // the output intent; `PDFRS_PDFA_FONT=<.ttf>` adds a sample with a real
+    // font. Expected: every pdfa_*.pdf conforms except pdfa_helvetica.pdf
+    // (Helvetica is not embedded).
+    let Some(icc) = std::env::var_os("PDFRS_PDFA_ICC") else {
+        return;
+    };
+    let base = pdfa_document(&std::fs::read(icc).unwrap());
+    let doc = Document::parse(&base).unwrap();
+    std::fs::write(dir.join("pdfa_unsigned.pdf"), &base).unwrap();
+    let visible = |look: Appearance| {
+        options()
+            .with_rect(Rect::new(72.0, 400.0, 372.0, 480.0))
+            .with_appearance(look)
+    };
+    let test = pdfrs::sign::TrueTypeFont::from_bytes(test_font(0)).unwrap();
+    let samples = [
+        ("pdfa_invisible.pdf", options()),
+        (
+            "pdfa_test_font.pdf",
+            visible(Appearance::default().with_font(test).with_text("AB \u{C4}\n\u{3A9} BA")),
+        ),
+        (
+            "pdfa_helvetica.pdf",
+            visible(Appearance::default().with_text("Signed by Alice")),
+        ),
+    ];
+    for (name, opts) in samples {
+        let signed = pades::sign(&doc, &opts, &signer(false)).unwrap();
+        std::fs::write(dir.join(name), signed).unwrap();
+    }
+    if let Some(path) = std::env::var_os("PDFRS_PDFA_FONT") {
+        let font = pdfrs::sign::TrueTypeFont::from_file(path).unwrap();
+        let look = Appearance::default()
+            .with_font(font)
+            .with_image(JpegImage::from_bytes(tiny_jpeg()).unwrap())
+            .with_text("Firmato da Niccol\u{f2} \u{2014} \u{141}ukasz \u{17b}\u{f3}\u{142}\u{107}\n\u{391}\u{3bb}\u{3ad}\u{3be}\u{3b1}\u{3bd}\u{3b4}\u{3c1}\u{3bf}\u{3c2} \u{410}\u{43b}\u{435}\u{43a}\u{441}\u{430}\u{43d}\u{434}\u{440}");
+        let signed = pades::sign(&doc, &visible(look), &signer(true)).unwrap();
+        let signed_doc = Document::parse(&signed).unwrap();
+        let data = ValidationData::from_signatures(&signed_doc).unwrap();
+        let lt = pades::add_validation_data(&signed_doc, &data, true).unwrap();
+        std::fs::write(dir.join("pdfa_real_font_lt.pdf"), lt).unwrap();
+    }
+}
+
+/// A PDF/A-2b document: XMP metadata identifying the part and conformance,
+/// an sRGB output intent with the ICC profile `icc`, a trailer `/ID`, and a
+/// page drawing a coloured rectangle (no text, so no fonts).
+fn pdfa_document(icc: &[u8]) -> Vec<u8> {
+    let mut b = PdfBuilder::new();
+    let catalog = b.reserve();
+    let tree = b.reserve();
+    let content = b.add_stream("", b"0.2 0.4 0.8 rg 72 600 468 120 re f");
+    let page = b.add(&format!(
+        "<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents {content} 0 R >>"
+    ));
+    let profile = b.add_stream("/N 3", icc);
+    let xmp = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+               <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+               <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+               <rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\n\
+               <pdfaid:part>2</pdfaid:part>\n<pdfaid:conformance>B</pdfaid:conformance>\n\
+               </rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>";
+    let metadata = b.add_stream("/Type /Metadata /Subtype /XML", xmp.as_bytes());
+    b.set(
+        catalog,
+        &format!(
+            "<< /Type /Catalog /Pages {tree} 0 R /Metadata {metadata} 0 R /OutputIntents [<< /Type /OutputIntent \
+             /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /Info (sRGB IEC61966-2.1) \
+             /DestOutputProfile {profile} 0 R >>] >>"
+        ),
+    );
+    b.set(tree, &format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"));
+    b.root(catalog);
+    b.trailer_extra("/ID [<00112233445566778899AABBCCDDEEFF> <00112233445566778899AABBCCDDEEFF>]");
+    b.build()
 }
 
 // ------------------------------------------------------------- PKCS#11
