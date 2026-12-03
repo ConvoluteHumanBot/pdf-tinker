@@ -148,7 +148,7 @@ Every change outside this feature's own module(s), so the main session can merge
 
 Written here when the work is ready to merge; the main session folds it in.
 
-Step 6 (not folded yet):
+Step 6: folded into `main` (commit 90e4f51); its lines, for reference:
 
 - **CLAUDE.md, Architecture tree, `appearance/` entry:** add `pdfa.rs` (PDF/A declaration from the XMP metadata, `pdfaid:part`).
 - **CLAUDE.md, Status, embedded TrueType fonts / PDF/A bullet:** replace "The Helvetica appearance fails only 6.2.11.4.1 (font not embedded), as expected." with "In a document that declares PDF/A, appearance text without `Appearance::font` is refused (`InvalidInput`): pdfrs bundles no font program and never writes a non-conforming appearance (maintainer, 2026-12-03; the same rule as form filling)."
