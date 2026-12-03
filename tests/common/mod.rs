@@ -520,6 +520,17 @@ pub fn sample_form_with(compressed: bool, pathological: bool) -> Vec<u8> {
     if compressed { b.build_compressed() } else { b.build() }
 }
 
+/// Adds XMP metadata declaring PDF/A-2b and returns its object number, for
+/// the catalog's `/Metadata`. Only the declaration (the document is not
+/// otherwise conforming): enough for pdfrs to apply PDF/A's rules.
+pub fn pdfa_metadata(b: &mut PdfBuilder) -> u32 {
+    let xmp = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+               <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+               <rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\
+               <pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance>\
+               </rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+    b.add_stream("/Type /Metadata /Subtype /XML", xmp.as_bytes())
+}
 /// Single-page document with Helvetica as `/F1`.
 pub fn single_page(content: &str) -> Vec<u8> {
     text_document(&[content]).build()

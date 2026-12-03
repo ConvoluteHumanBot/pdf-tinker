@@ -4,6 +4,7 @@
 //! rotation.
 
 pub(crate) mod embed;
+pub(crate) mod pdfa;
 pub(crate) mod text;
 pub(crate) mod truetype;
 

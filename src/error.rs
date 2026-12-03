@@ -74,8 +74,9 @@ pub enum Error {
     Crypto(String),
     /// Reading a file failed (the message names the file and the reason).
     Io(String),
-    /// The font chosen for a signature appearance has no glyph for this
-    /// character.
+    /// The font of a signature or form-field appearance (the caller's, the
+    /// field's own, or Helvetica with WinAnsiEncoding when none is given)
+    /// has no glyph for this character.
     MissingGlyph(char),
     /// A value cannot be put in this form field (unknown name, wrong kind of
     /// value, longer than `/MaxLen`, not one of the options...).

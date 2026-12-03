@@ -285,12 +285,7 @@ fn read_only_fields_need_the_option() {
 /// enough for pdfrs to apply PDF/A's rules).
 fn pdfa_declared_form() -> Vec<u8> {
     let mut b = text_document(&[""]);
-    let xmp = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
-               <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
-               <rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\
-               <pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance>\
-               </rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
-    let metadata = b.add_stream("/Type /Metadata /Subtype /XML", xmp.as_bytes());
+    let metadata = pdfa_metadata(&mut b);
     let name = b.add("<< /FT /Tx /T (name) /F 4 /Rect [100 700 300 720] /DA (/Helv 0 Tf 0 g) >>");
     let agree = b.add_stream("/Type /XObject /Subtype /Form /BBox [0 0 12 12]", b"");
     let check = b.add(&format!(

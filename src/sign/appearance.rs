@@ -4,9 +4,11 @@
 //! shared with form filling ([`crate::appearance`]).
 
 use crate::appearance::embed::{EmbeddedFont, embed_font};
+use crate::appearance::pdfa::pdfa_part;
 use crate::appearance::text::{Glyph, HELVETICA_METRICS, LEADING, Metrics, block_height, fit_text, helvetica_glyph};
 use crate::appearance::truetype::TrueTypeFont;
 use crate::appearance::{key, normalize_rotation};
+use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::geom::Rect;
 use crate::object::{Dict, ObjId, Object, PdfString, Stream};
@@ -34,13 +36,17 @@ pub struct Appearance {
     ///
     /// The characters available depend on [`Appearance::font`]: with a
     /// TrueType font, every character it has a glyph for (one it lacks is
-    /// an [`Error::MissingGlyph`]); without, Helvetica with
-    /// WinAnsiEncoding, where characters outside it (Latin-1 plus a few
-    /// such as `€`, `–`, `“”`) are drawn as `?`.
+    /// an [`Error::MissingGlyph`]); without, the characters of Helvetica
+    /// with WinAnsiEncoding (Latin-1 plus a few such as `€`, `–`, `“”`),
+    /// and any other is an [`Error::MissingGlyph`] too: pdfrs never draws a
+    /// substitute.
     pub text: String,
     /// The font of the text. Default: `None`, Helvetica, one of the
     /// standard fonts every viewer has, so it is not embedded: small, but
-    /// limited to WinAnsiEncoding and not allowed by PDF/A.
+    /// limited to WinAnsiEncoding and not allowed by PDF/A. In a document
+    /// that declares PDF/A (`pdfaid:part` in its XMP metadata), text without
+    /// a font is an [`Error::InvalidInput`]: pdfrs bundles no font program,
+    /// so it never writes a non-conforming appearance.
     ///
     /// A [`TrueTypeFont`] is embedded (only the glyphs used, when its
     /// license allows) in the form PDF/A requires: use one for documents
@@ -197,11 +203,24 @@ impl JpegImage {
 }
 
 /// What the appearances of one signature share: the image and the embedded
-/// font, each written to the update once.
+/// font, each written to the update once, and whether the document is
+/// PDF/A.
 #[derive(Default)]
 pub(crate) struct Shared {
     image: Option<ObjId>,
     font: Option<EmbeddedFont>,
+    /// The document declares PDF/A: text needs an embedded font.
+    pdfa: bool,
+}
+
+impl Shared {
+    /// The shared state for a signature on `doc`.
+    pub(crate) fn for_document(doc: &Document<'_>) -> Self {
+        Shared {
+            pdfa: pdfa_part(doc).is_some(),
+            ..Shared::default()
+        }
+    }
 }
 
 /// The text of an appearance as glyphs of its font.
@@ -353,14 +372,25 @@ fn shape<'a>(
 ) -> Result<Shaped> {
     let lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     let Some(font) = &appearance.font else {
+        // Helvetica is not embedded: PDF/A forbids it (ISO 19005-2
+        // 6.2.11.4.1), and pdfrs bundles no font program to embed instead.
+        if shared.pdfa {
+            return Err(Error::InvalidInput(
+                "PDF/A needs embedded fonts: set Appearance::font for the appearance text",
+            ));
+        }
         let mut helvetica = Dict::new();
         helvetica.insert(key("Type"), name("Font"));
         helvetica.insert(key("Subtype"), name("Type1"));
         helvetica.insert(key("BaseFont"), name("Helvetica"));
         helvetica.insert(key("Encoding"), name("WinAnsiEncoding"));
+        let glyph = |c: char| helvetica_glyph(c).ok_or(Error::MissingGlyph(c));
+        let paragraphs = lines
+            .map(|l| l.chars().map(glyph).collect::<Result<Vec<Glyph>>>())
+            .collect::<Result<Vec<_>>>()?;
         return Ok(Shaped {
-            paragraphs: lines.map(|l| l.chars().map(helvetica_glyph).collect()).collect(),
-            space: helvetica_glyph(' '),
+            paragraphs,
+            space: glyph(' ')?,
             metrics: HELVETICA_METRICS,
             font: Object::Dictionary(helvetica),
             two_byte: false,

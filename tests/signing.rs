@@ -627,6 +627,47 @@ fn docmdp_permissions_from_every_source() {
     assert!(sign::prepare(&doc, &options()).is_ok());
 }
 
+#[test]
+fn pdfa_documents_need_an_embedded_appearance_font() {
+    let pdfa = |declared: bool| {
+        let mut b = text_document(&["BT /F1 12 Tf 72 720 Td (Contract text) Tj ET"]);
+        let metadata = pdfa_metadata(&mut b);
+        let entry = if declared {
+            format!("/Metadata {metadata} 0 R")
+        } else {
+            String::new()
+        };
+        b.set(1, &format!("<< /Type /Catalog /Pages 2 0 R {entry} >>"));
+        b.build()
+    };
+    let pdf = pdfa(true);
+    let doc = Document::parse(&pdf).unwrap();
+    let rect = Rect::new(50.0, 50.0, 250.0, 110.0);
+    let visible = |look: sign::Appearance| options().with_rect(rect).with_appearance(look);
+    let helvetica = sign::Appearance::default().with_text("Signed");
+    // Text without a font would be Helvetica, not embedded: refused, with
+    // one widget or several.
+    for opts in [
+        visible(helvetica.clone()),
+        visible(helvetica.clone()).with_additional_widget(0, Rect::new(300.0, 50.0, 500.0, 110.0)),
+    ] {
+        let err = sign::sign(&doc, &opts, &fake_signature).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(m) if m.contains("PDF/A")), "{err:?}");
+    }
+    // An embedded font, an image without text, an invisible signature: fine.
+    let font = sign::TrueTypeFont::from_bytes(test_font(0)).unwrap();
+    let image = sign::JpegImage::from_bytes(jpeg(64, 32)).unwrap();
+    for opts in [
+        visible(sign::Appearance::default().with_font(font).with_text("AB")),
+        visible(sign::Appearance::default().with_image(image)),
+        options().with_appearance(helvetica.clone()),
+    ] {
+        sign::sign(&doc, &opts, &fake_signature).unwrap();
+    }
+    // Without the declaration, Helvetica as before.
+    let plain = pdfa(false);
+    sign::sign(&Document::parse(&plain).unwrap(), &visible(helvetica), &fake_signature).unwrap();
+}
 fn existing(name: &str) -> SignOptions {
     options().with_create_field(false).with_field_name(name)
 }
@@ -1115,12 +1156,20 @@ fn appearance_layout() {
     assert!(long.matches(" Tj").count() > 2, "{long}");
     let lines = content(sign::Appearance::default().with_text("Alice\n\nTorino\n"));
     assert!(lines.contains("(Alice) Tj\nT*\nT* (Torino) Tj\nET"), "{lines}");
-    // WinAnsi codes (the euro is 0x80); characters outside it become '?'.
-    let euro = content(sign::Appearance::default().with_text("1 000 \u{20ac} \u{3a9}"));
-    assert!(euro.contains("<31203030302080203F> Tj"), "{euro}");
+    // WinAnsi codes (the euro is 0x80, the en dash 0x96, tabs are spaces).
+    let euro = content(sign::Appearance::default().with_text("1 000 \u{20ac} \u{2013}\tx"));
+    assert!(euro.contains("<3120303030208020962078> Tj"), "{euro}");
+
+    // A character outside WinAnsiEncoding, without a font: refused, never
+    // drawn as a substitute (Helvetica has no glyph for it).
+    let doc = Document::parse(&base).unwrap();
+    for text in ["1 000 \u{20ac} \u{3a9}", "Alice\n\u{141}ukasz"] {
+        let look = sign::Appearance::default().with_text(text);
+        let err = sign::sign(&doc, &opts.clone().with_appearance(look), &fake_signature).unwrap_err();
+        assert!(matches!(err, Error::MissingGlyph('\u{3a9}' | '\u{141}')), "{err:?}");
+    }
 
     // Text that cannot fit is refused, not cut or shrunk to nothing.
-    let doc = Document::parse(&base).unwrap();
     for look in [
         sign::Appearance::default().with_text("word ".repeat(500)),
         sign::Appearance::default().with_text("Signed").with_font_size(60.0),

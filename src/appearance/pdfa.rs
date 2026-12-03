@@ -1,9 +1,10 @@
 //! PDF/A identification (ISO 19005): the `pdfaid:part` property in the
 //! document's XMP metadata (the catalog's `/Metadata` stream).
 //!
-//! A PDF/A document must keep conforming after an update, so form filling
-//! refuses what PDF/A forbids instead of writing it: fonts that are not
-//! embedded and `/NeedAppearances`.
+//! A PDF/A document must keep conforming after an update, so the
+//! strategies that write appearances (signing, form filling) refuse what
+//! PDF/A forbids instead of writing it: fonts that are not embedded and,
+//! for forms, `/NeedAppearances`.
 
 use crate::document::Document;
 
@@ -11,7 +12,7 @@ use crate::document::Document;
 const PDFAID_NS: &[u8] = b"http://www.aiim.org/pdfa/ns/id/";
 
 /// The PDF/A part the document declares (1 to 4), if any.
-pub(super) fn pdfa_part(doc: &Document<'_>) -> Option<u32> {
+pub(crate) fn pdfa_part(doc: &Document<'_>) -> Option<u32> {
     let catalog = doc.catalog().ok()?;
     let metadata = doc.deref(catalog.get("Metadata")?).ok()?;
     let xmp = doc.decode_stream(metadata.as_stream()?).ok()?;

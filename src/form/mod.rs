@@ -13,7 +13,6 @@
 
 mod appearance;
 mod fill;
-mod pdfa;
 mod read;
 
 pub use crate::appearance::truetype::TrueTypeFont;
