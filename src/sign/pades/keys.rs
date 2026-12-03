@@ -12,6 +12,33 @@ pub(crate) fn crypto_err(e: impl std::fmt::Display) -> Error {
     Error::Crypto(e.to_string())
 }
 
+/// Header length and content length of the DER element at the start of
+/// `der` (single-byte tags, definite lengths up to four length bytes).
+fn element_len(der: &[u8]) -> Option<(usize, usize)> {
+    let first = *der.get(1)?;
+    if first < 0x80 {
+        return Some((2, usize::from(first)));
+    }
+    let n = usize::from(first & 0x7F);
+    if n == 0 || n > 4 {
+        return None;
+    }
+    let len = der
+        .get(2..2 + n)?
+        .iter()
+        .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
+    Some((2 + n, len))
+}
+
+/// The first element inside the DER SEQUENCE `der`, as encoded: the signed
+/// part of a certificate, CRL or OCSP response.
+pub(crate) fn first_element(der: &[u8]) -> Option<&[u8]> {
+    let (header, len) = element_len(der)?;
+    let inner = der.get(header..header.checked_add(len)?)?;
+    let (h, l) = element_len(inner)?;
+    inner.get(..h.checked_add(l)?)
+}
+
 pub(crate) mod oid {
     use const_oid::ObjectIdentifier as Oid;
 
@@ -39,6 +66,11 @@ pub(crate) mod oid {
     /// `id-aa-ets-sigPolicyId` (CAdES signature-policy-identifier).
     pub(crate) const SIG_POLICY_ID: Oid = Oid::new_unwrap("1.2.840.113549.1.9.16.2.15");
     pub(crate) const SHA1: Oid = Oid::new_unwrap("1.3.14.3.2.26");
+    pub(crate) const SHA1_WITH_RSA: Oid = Oid::new_unwrap("1.2.840.113549.1.1.5");
+    /// `id-ri-ocsp-response`: an OCSP response in CMS `RevocationInfoChoices`.
+    pub(crate) const RI_OCSP_RESPONSE: Oid = Oid::new_unwrap("1.3.6.1.5.5.7.16.2");
+    /// `adbe-revocationInfoArchival`: revocation data as a signed attribute.
+    pub(crate) const ADBE_REVOCATION_ARCHIVAL: Oid = Oid::new_unwrap("1.2.840.113583.1.1.8");
     pub(crate) const RIPEMD160: Oid = Oid::new_unwrap("1.3.36.3.2.1");
     pub(crate) const KEY_USAGE: Oid = Oid::new_unwrap("2.5.29.15");
 }
@@ -413,6 +445,12 @@ impl Certificate {
 
     pub(crate) fn x509(&self) -> &x509_cert::Certificate {
         &self.parsed
+    }
+
+    /// The `tbsCertificate` bytes exactly as encoded (what the issuer
+    /// signed), without re-encoding.
+    pub(crate) fn tbs_bytes(&self) -> Option<&[u8]> {
+        first_element(&self.der)
     }
 
     pub(crate) fn from_x509(parsed: x509_cert::Certificate) -> Result<Self> {

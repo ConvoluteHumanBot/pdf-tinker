@@ -83,6 +83,9 @@ src/
                       builder + CmsSigner (PAdES/PKCS#7); timestamp.rs: TimestampClient, token fetch/check,
                       LocalTimestampAuthority, timestamp_document; verify.rs: verification; ltv.rs: DSS/VRI;
                       constraints.rs: signer-side /SV (encoding, digest, /Cert checks);
+                      trust.rs: ValidationContext, RevocationFetcher, validate (ETSI time model),
+                      TrustReport; path.rs: path building + RFC 5280 checks; revocation.rs: OCSP/CRL
+                      evidence and status (x509-ocsp);
                       pkcs11.rs (feature `pkcs11`): Pkcs11Signer via cryptoki
 ```
 
@@ -165,7 +168,7 @@ Next (see the README roadmap):
   - **Checked on the corpus** (`corpus_documents_can_be_signed`: signs every document and checks parse, original-bytes prefix, whole-file coverage and unchanged text) and against MuPDF and pypdf (all corpus documents open without repair or warnings).
 - [x] Signing backend (feature `pades`, approved 2026-12-01): RustCrypto pure-Rust crates, chosen because the machine has no usable C toolchain for ring/aws-lc/openssl and for safety. These are the stable generation (`cms` 0.2, `der` 0.7, `x509-cert` 0.2, `rsa` 0.9, `p256`/`p384` 0.13, `sha2` 0.10); migrate when `cms` 0.3 is final.
   - **Signing:** PAdES B-B/B-T/B-LT/B-LTA, PKCS#7.
-  - **Verification:** digest, signature and timestamps. Certificate trust is NOT checked yet.
+  - **Verification:** digest, signature and timestamps; certificate trust via `validate_signatures` (below).
   - **Other features:** visible appearance, DocMDP certification, PKCS#11 (feature `pkcs11`, `cryptoki` 0.10).
   - **Validation:**
     - pyHanko (in `~/pdfrs-bench/venv`) validates all levels as intact, valid and trusted.
@@ -201,7 +204,14 @@ Next (see the README roadmap):
   - **Checks:** synthetic font in `tests/common/test_font.rs` (shared with the unit tests via `#[path]`, so CI needs no system fonts); damaged-font mutation test (never panics). Manually with DejaVu Sans and Arial: MuPDF renders Italian, Polish, Czech, Hungarian, Greek and Cyrillic correctly, FreeType loads every subset, and text extracted after `bake()` matches through our ToUnicode.
   - **PDF/A (veraPDF 1.30.4, 2026-12-03):** a synthetic PDF/A-2b base (`pdfa_document` in `tests/pades.rs`) stays conformant after an invisible signature, a visible one with the test font, and a visible one with DejaVu Sans + JPEG at B-LT. No rule beyond the declared part/level fails under 2u/3b/3u either, so the ToUnicode maps satisfy level U. The Helvetica appearance fails only 6.2.11.4.1 (font not embedded), as expected. Re-run: `write_samples` with `PDFRS_PADES_OUT`, `PDFRS_PDFA_ICC=<sRGB .icc>` and optionally `PDFRS_PDFA_FONT=<.ttf>`, then `verapdf --flavour 2b <dir>/pdfa_*.pdf`. veraPDF runs only as an external tool (portable JRE + veraPDF under `~/tools` in WSL).
   - **Not supported yet:** CFF/OTF, `.ttc`, shaping (Arabic, Hebrew, Indic), CJK line breaking (no spaces), no deflate encoder (font streams are stored uncompressed).
-- [ ] Later: certificate trust validation (chains, OCSP/CRL checking), RSASSA-PSS, PKCS#12.
+- [x] Certificate trust validation (maintainer's decisions, 2026-12-03: caller-supplied roots only; offline + pluggable fetching, no HTTP in pdfrs; ETSI EN 319 102-1 time model; OCSP parsing with RustCrypto `x509-ocsp` 0.2.1, added to `pades`).
+  - **API:** `ValidationContext` (roots, intermediates, extra validation data, `RevocationFetcher`, time, `RevocationChecking` Required/IfAvailable/Off) → `pades::validate` / `Document::validate_signatures`; `VerificationReport::trust` and `TimestampReport::trust` hold a `TrustReport` (status, chain with per-certificate `RevocationStatus`, validation time, issues). `verify_signatures` is unchanged (`trust: None`).
+  - **Paths (`path.rs`):** DFS through CMS + DSS + token + caller certificates to an anchor (`MAX_PATH_LEN` 16, `MAX_PATHS` 32); names compared per RFC 5280 7.1. Checks: validity at the validation time, unknown critical extensions, CA basic constraints + pathLen + keyCertSign, name constraints (directoryName, rfc822, dNS only), leaf key usage; a TSA needs a critical timeStamping EKU (RFC 3161 2.3). Policies are recognised but not processed. The anchor itself is not checked.
+  - **Revocation (`revocation.rs`):** OCSP (issuer, or delegated responder with OCSPSigning issued by the issuer) and CRLs (issuer with cRLSign; IDP scope checked; indirect and delta CRLs skipped). Sources: DSS, CMS `adbe-revocationInfoArchival` / RFC 5940 OCSP, caller data, fetcher (AIA OCSP first, then CRL DPs). Fresh = produced at/after the validation time or the time within thisUpdate..nextUpdate (24 h without nextUpdate). Revoked at/before t → `Failed`; on hold → Indeterminate; revoked later → good at t. Expired certificates need archiveCutoff / expiredCertsOnCRL for a "good".
+  - **Time model:** signatures newest first; a trusted document timestamp is proof of existence for everything ending before its contents; a valid trusted signature timestamp moves the signer's validation time back to the timestamp time (`time_from_timestamp`).
+  - **Tests:** `tests/trust.rs` (generated PKI, OCSP + CRLs, mock fetcher, mutated revocation data never panics). Private corpus: the signatures embed only the signer's certificate, so every result is NoChain.
+  - **pyHanko comparison** (`PDFRS_TRUST_OUT=<dir> cargo test --features pades --test trust write_samples`, trust `root.pem`): the classic validator with hard-fail revocation and the DSS agrees on every sample (expired signer and expired TSA when checked at the timestamp time). On the revoked samples its full validation fails on the TSA's unrelated OCSP response; its `verify_crl` alone agrees with pdfrs. Its AdES-LTA mode reports INDETERMINATE on every sample because it doesn't pick up the TSA's revocation data from the DSS (not pursued).
+- [ ] Later: RSASSA-PSS, PKCS#12; trust: policy processing, indirect/delta CRLs, more name-constraint forms.
 - [x] PDF 2.0 single-widget rule (maintainer's decision, 2026-12-02): ISO 32000-2 12.7.5.5 says signature fields "shall never refer to more than one annotation" (new in 2.0, absent from ISO 32000-1 12.7.4.5). `additional_widgets` on a new field is `InvalidInput` when `read::is_pdf_2` (header version, or a later catalog `/Version`); PDF 1.x keeps the feature. Existing multi-widget fields made by the form author are still filled as they are.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets

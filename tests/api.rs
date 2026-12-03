@@ -297,6 +297,82 @@ fn seed_value_api() {
     let _: pdfrs::Result<()> = Fixed.check_seed_value(&seed);
 }
 
+#[cfg(feature = "pades")]
+#[test]
+fn trust_validation_api() {
+    use pdfrs::sign::SignatureInfo;
+    use pdfrs::sign::pades::{
+        self, Certificate, ChainCertificate, RevocationChecking, RevocationFetcher, RevocationKind, RevocationOrigin,
+        RevocationReason, RevocationStatus, TrustIssue, TrustReport, TrustStatus, ValidationContext, ValidationData,
+        VerificationReport,
+    };
+    use std::time::SystemTime;
+
+    struct Offline;
+    impl RevocationFetcher for Offline {
+        fn fetch_ocsp(&self, _url: &str, _request: &[u8]) -> pdfrs::Result<Vec<u8>> {
+            Err(Error::Io("offline".into()))
+        }
+        fn fetch_crl(&self, _url: &str) -> pdfrs::Result<Vec<u8>> {
+            Err(Error::Io("offline".into()))
+        }
+    }
+
+    #[allow(dead_code)]
+    fn compiles(doc: &Document<'_>, root: Certificate) -> pdfrs::Result<()> {
+        let context = ValidationContext::new()
+            .with_trust_root(root.clone())
+            .with_trust_roots(vec![root.clone()])
+            .with_intermediate(root)
+            .with_validation_data(ValidationData::default())
+            .with_fetcher(Offline)
+            .with_time(SystemTime::now())
+            .with_revocation_checking(RevocationChecking::IfAvailable);
+        let _: Vec<(SignatureInfo, VerificationReport)> = doc.validate_signatures(&context)?;
+        for (_, report) in pades::validate(doc, &context)? {
+            let _: bool = report.is_trusted();
+            let _: Option<TrustReport> = report.timestamp.and_then(|t| t.trust);
+            let Some(trust) = report.trust else { continue };
+            let _: (TrustStatus, SystemTime, bool) = (trust.status, trust.validation_time, trust.time_from_timestamp);
+            for issue in &trust.issues {
+                let _: String = issue.to_string();
+                if let TrustIssue::Revoked { certificate, time } = issue {
+                    let _: (&String, &SystemTime) = (certificate, time);
+                }
+            }
+            for ChainCertificate {
+                certificate,
+                revocation,
+                ..
+            } in trust.chain
+            {
+                let _: Certificate = certificate;
+                match revocation {
+                    RevocationStatus::Good { source } => {
+                        let _: (RevocationKind, RevocationOrigin) = (source.kind, source.origin);
+                    }
+                    RevocationStatus::Revoked { time, reason, source } => {
+                        let _: (SystemTime, Option<RevocationReason>, RevocationKind) = (time, reason, source.kind);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    assert_send_sync::<ValidationContext>();
+    assert_send_sync::<TrustReport>();
+    assert_eq!(RevocationChecking::default(), RevocationChecking::Required);
+    assert!(
+        TrustIssue::NoChain {
+            certificate: "CN=Alice".into()
+        }
+        .to_string()
+        .contains("no path to a trust root")
+    );
+}
+
 #[test]
 fn errors_display_meaningfully() {
     let e = Error::PageOutOfRange { index: 3, count: 1 };

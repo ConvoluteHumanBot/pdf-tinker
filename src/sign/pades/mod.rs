@@ -15,6 +15,12 @@
 //! One signature shown in several places:
 //! [`SignOptions::with_additional_widget`] (signed once).
 //!
+//! Checking signatures: [`Document::verify_signatures`](crate::Document::verify_signatures)
+//! (integrity: digest, signature value, timestamps) and
+//! [`Document::validate_signatures`](crate::Document::validate_signatures)
+//! (also certificate trust: chains to the caller's roots, OCSP/CRL
+//! revocation, timestamp-based validation times; see [`validate`]).
+//!
 //! # Choosing a key
 //!
 //! The signature algorithm follows the signer's key and certificate. When
@@ -41,6 +47,12 @@
 //! for (info, report) in doc.verify_signatures()? {
 //!     println!("{}: intact = {}", info.field_name, report.is_intact());
 //! }
+//!
+//! let roots = pades::Certificate::from_pem(&std::fs::read_to_string("roots.pem")?)?;
+//! let context = pades::ValidationContext::new().with_trust_roots(roots);
+//! for (info, report) in doc.validate_signatures(&context)? {
+//!     println!("{}: trusted = {}", info.field_name, report.is_trusted());
+//! }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -48,9 +60,12 @@ mod cms;
 mod constraints;
 mod keys;
 mod ltv;
+mod path;
 #[cfg(feature = "pkcs11")]
 mod pkcs11;
+mod revocation;
 mod timestamp;
+mod trust;
 mod verify;
 
 pub use cms::CmsSigner;
@@ -59,6 +74,10 @@ pub use ltv::{ValidationData, add_validation_data};
 #[cfg(feature = "pkcs11")]
 pub use pkcs11::Pkcs11Signer;
 pub use timestamp::{LocalTimestampAuthority, TimestampClient, timestamp_document};
+pub use trust::{
+    ChainCertificate, RevocationChecking, RevocationFetcher, RevocationKind, RevocationOrigin, RevocationReason,
+    RevocationSource, RevocationStatus, TrustIssue, TrustReport, TrustStatus, ValidationContext, validate,
+};
 pub use verify::{TimestampReport, VerificationReport, verify};
 
 use crate::document::Document;

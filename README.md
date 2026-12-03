@@ -62,6 +62,13 @@ let signed = pades::sign(&doc, &SignOptions::default().with_reason("Approval"), 
 for (info, report) in pdfrs::Document::parse(&signed)?.verify_signatures()? {
     println!("{}: intact = {}, covers {:?}", info.field_name, report.is_intact(), report.coverage);
 }
+
+// Certificate trust: chains to your roots, revocation from the DSS or your data.
+let roots = pades::Certificate::from_pem(&std::fs::read_to_string("roots.pem")?)?;
+let context = pades::ValidationContext::new().with_trust_roots(roots);
+for (info, report) in pdfrs::Document::parse(&signed)?.validate_signatures(&context)? {
+    println!("{}: trusted = {}", info.field_name, report.is_trusted());
+}
 ```
 
 Without `pades`, any backend can plug in through the `sign::Signer` trait (or `prepare` + `embed` for remote signing).
@@ -74,6 +81,7 @@ cargo run --release --example extract -- file.pdf --spans      # text with posit
 cargo run --release --example extract -- file.pdf --stream-order
 cargo run --release --example prepare_signature -- in.pdf out.pdf   # empty signature field, for inspection
 cargo run --release --features pades --example verify -- file.pdf   # verify signatures
+cargo run --release --features pades --example verify -- file.pdf --trust roots.pem   # and certificate trust
 ```
 
 ### Cargo features
@@ -146,7 +154,8 @@ cargo run --release --features pades --example verify -- file.pdf   # verify sig
 | PAdES levels: B-B, B-T (signature timestamp), B-LT (DSS with certificates, OCSP responses, CRLs, optional VRI), B-LTA (document timestamp) | ✅ |
 | RFC 3161 timestamps through a pluggable `TimestampClient` (any HTTP client), plus `LocalTimestampAuthority` for tests and internal TSAs | ✅ |
 | Verification (`Document::verify_signatures`): digest, signature value, signature and document timestamps, coverage | ✅ |
-| Certificate trust (chain building to trusted roots, revocation checking) | ❌ reported as "not checked" |
+| Certificate trust (`Document::validate_signatures` / `pades::validate` with a `ValidationContext`): chains built to the caller's trust roots only (from the CMS, DSS, timestamp tokens and caller intermediates), RFC 5280 path checks (validity, basic constraints and path length, key usage, name constraints, unknown critical extensions; a critical time-stamping usage for TSAs), revocation through OCSP and CRLs found in the DSS, the CMS (`adbe-revocationInfoArchival`), the caller's data or a pluggable `RevocationFetcher` (pdfrs ships no HTTP client); missing revocation data `Required` (default), `IfAvailable` or `Off`. Time model after ETSI EN 319 102-1: a trusted signature timestamp moves the validation time back, and a trusted document timestamp extends the earlier signatures and timestamps it covers, so a certificate that expired or was revoked later still validates. Results: `Trusted`, `Failed` (revoked) or `Indeterminate`, with the chain and the revocation source of every certificate | ✅ |
+| &nbsp;&nbsp;• certificate policies (recognised, not processed), name constraints other than directory names, e-mail addresses and DNS names, indirect and delta CRLs, revocation of delegated OCSP responders; revocation data without `nextUpdate` counts as fresh for 24 hours | ❌ |
 | Visible appearance: the caller's text only (pdfrs adds none), word-wrapped to the box with real Helvetica widths and sized automatically (4–72 pt; text that cannot fit is an error, never cut), optional JPEG image on the left or right; upright on rotated pages (`/Rotate`, or an existing widget's `/MK /R`) | ✅ |
 | Appearance text in an embedded TrueType font (`sign::TrueTypeFont::from_file` / `from_bytes`, `Appearance::with_font`), e.g. for Central European, Greek or Cyrillic text: subset to the glyphs used (whole font if its license forbids subsetting), embedded as PDF/A requires (Type0 Identity-H, CIDFontType2, `/CIDToGIDMap /Identity`, widths from the font, `/CIDSet`, `/ToUnicode`); fonts whose license forbids embedding are refused; a character the font lacks is `Error::MissingGlyph` (PDF/A forbids `.notdef`). The default, Helvetica, is not embedded, so it is not PDF/A. Signing a PDF/A-2b document (invisible, or visible with an embedded font and a JPEG, up to B-LT) keeps it conformant according to veraPDF | ✅ |
 | &nbsp;&nbsp;• OpenType/CFF (`.otf`) and collection (`.ttc`) fonts, scripts that need shaping (Arabic, Hebrew, Indic), line breaking for CJK text without spaces, PNG images with transparency | ❌ |
@@ -162,7 +171,7 @@ cargo run --release --features pades --example verify -- file.pdf   # verify sig
 | &nbsp;&nbsp;• `pades::sign` checks the signer: certificate `/Subject`, `/Issuer` (chain verified by signature), `/OID` policies, `/SubjectDN`, `/KeyUsage`; required `/TimeStamp` needs a TSA | ✅ |
 | &nbsp;&nbsp;• other signers vouch through `Signer::check_seed_value`; the default refuses required signer constraints | ✅ |
 | &nbsp;&nbsp;• required `/LegalAttestation`, `/AppearanceFilter`, `/AddRevInfo` (revocation data inside a PKCS#7 signature) | ❌ refused (signing does not take place, as the spec requires) |
-| RSASSA-PSS, PKCS#12 key files, fetching OCSP/CRL from the network | ❌ |
+| RSASSA-PSS, PKCS#12 key files, a built-in HTTP client for OCSP/CRL (plug one in through `RevocationFetcher`) | ❌ |
 | Signing encrypted or repaired documents | ❌ rejected explicitly |
 
 **External validation:**
@@ -172,7 +181,8 @@ cargo run --release --features pades --example verify -- file.pdf   # verify sig
   - A *visible* approval signature in a **new** field after a certification is permitted by the spec (and Acrobat) but rejected by pyHanko's default policy, which is stricter on purpose (`allow_new_visible_after_certify`).
   - Visible signatures in **pre-existing** fields of a certified form pass pyHanko's default policy. pyHanko also reads back the FieldMDP lock written from the field's `/Lock`.
   - Seed values: pyHanko's check passes, with one exception. pyHanko's own forms write `/DigestMethod` entries as strings, and its validator rejects the spec's names (`[/SHA384]`), which it compares as `/sha384`. pdfrs follows the spec (an array of names) and reads both forms. A document locked by `/LockDocument` keeps its signature valid through B-LTA updates.
-- **On the real-world corpus,** pdfrs verification agrees with pyHanko on every third-party signature, including multi-revision documents.
+- **Trust validation** (generated test PKI with OCSP and CRLs, `PDFRS_TRUST_OUT=<dir> cargo test --features pades --test trust write_samples`): pyHanko, with hard-fail revocation and the document's DSS as its only revocation source, reaches the same verdict as pdfrs on every sample. That includes a signer whose certificate expired after the signature timestamp, and a timestamp authority kept valid by a later document timestamp; pyHanko checks both at the timestamp time. On the revoked-signer samples, pyHanko's full validation stops at an unrelated OCSP response (the TSA's) that it does not skip. Its CRL check alone agrees with pdfrs: revoked before the timestamp is revoked, and revoked after it is good at the timestamp time.
+- **On the real-world corpus,** pdfrs verification agrees with pyHanko on every third-party signature, including multi-revision documents. The corpus signatures embed only the signer's certificate, so they cannot exercise chains or revocation.
 - **Structure:** MuPDF opens every prepared document without repair or warnings, and pypdf reads it in strict mode without warnings.
 
 RSA signing uses the `rsa` crate, which is not hardened against timing side channels (RUSTSEC-2023-0071). For keys on shared machines, prefer ECDSA keys or a PKCS#11 token.
@@ -217,7 +227,7 @@ The next milestones, roughly in order:
 2. ~~**TrueType / CFF / Type 1 character tables.**~~ Done: fonts without `ToUnicode` (composite and simple) fall back to the embedded font program.
 3. ~~**Text location / search API.**~~ Done: `page_glyphs`, `search` / `search_page` with per-line rectangles. Text extraction and search are now **stable**; their refinements are listed under [Known limits](#known-limits-of-the-stable-components).
 4. **Encryption.** Standard security handler (RC4, AES-128/256) behind a `crypto` feature with external crypto crates.
-5. ~~**Incremental signing.**~~ Done: PAdES B-B to B-LTA, verification, timestamps, LTV, appearances, certification, PKCS#11. Efficiency work done: exact signature size, appended output without copying the original. *Next:* certificate trust validation.
+5. ~~**Incremental signing.**~~ Done: PAdES B-B to B-LTA, verification, timestamps, LTV, appearances, certification, PKCS#11. Efficiency work done: exact signature size, appended output without copying the original. Certificate trust validation done (caller roots, RFC 5280 paths, OCSP/CRL offline or through a pluggable fetcher, ETSI EN 319 102-1 time model). *Next:* RSASSA-PSS, PKCS#12.
 6. **Editing.** An owned, mutable object model and a writer (full rewrite and incremental save).
 7. **Performance work.** Memory-mapped input, benchmarks, SIMD in hot loops if profiling justifies it, parallel page extraction.
 8. **Rendering** (long term). Another `ContentSink` on top of the same interpreter.

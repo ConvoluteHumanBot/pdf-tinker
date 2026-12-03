@@ -11,6 +11,7 @@ use x509_cert::time::Time;
 
 use super::keys::{Certificate, DigestAlgorithm, crypto_err, oid};
 use super::timestamp::{signed_data, tst_info};
+use super::trust::{TrustReport, TrustStatus};
 use crate::error::{Error, Result};
 use crate::sign::{Coverage, SignatureInfo};
 
@@ -35,9 +36,13 @@ pub struct VerificationReport {
     /// Signature timestamp (PAdES B-T) or, for document timestamps, the
     /// timestamp itself.
     pub timestamp: Option<TimestampReport>,
-    /// Problems found, in plain words. Trust in the certificates (chain to
-    /// a trusted root, revocation) is **not** evaluated yet.
+    /// Problems found with the signature itself, in plain words. Problems
+    /// with certificate trust are in [`TrustReport::issues`].
     pub problems: Vec<String>,
+    /// Trust in the signer's certificate (chain to a trust root, revocation),
+    /// for a document timestamp the authority's. Only set by
+    /// [`validate`](super::validate); [`verify`] leaves it `None`.
+    pub trust: Option<TrustReport>,
 }
 
 impl VerificationReport {
@@ -49,6 +54,14 @@ impl VerificationReport {
             && self.signature_valid
             && self.coverage != Coverage::Invalid
             && self.timestamp.as_ref().is_none_or(|t| t.valid)
+    }
+
+    /// `true` when the signature [is intact](Self::is_intact) and its
+    /// certificate was found [trusted](TrustStatus::Trusted) by
+    /// [`validate`](super::validate). Always `false` after a plain
+    /// [`verify`].
+    pub fn is_trusted(&self) -> bool {
+        self.is_intact() && self.trust.as_ref().is_some_and(|t| t.status == TrustStatus::Trusted)
     }
 }
 
@@ -62,11 +75,44 @@ pub struct TimestampReport {
     pub valid: bool,
     /// The timestamp authority's certificate, if embedded.
     pub authority: Option<Certificate>,
+    /// Trust in the authority's certificate. Only set by
+    /// [`validate`](super::validate).
+    pub trust: Option<TrustReport>,
+}
+
+/// Validation material carried by a signature: certificates and revocation
+/// data embedded in its CMS structure and in its timestamp token.
+#[derive(Default)]
+pub(crate) struct Material {
+    /// Certificates of the timestamp token (signature or document timestamp).
+    pub(crate) token_certificates: Vec<Certificate>,
+    /// DER CRLs (CMS `crls`, Adobe revocation archival attribute).
+    pub(crate) crls: Vec<Vec<u8>>,
+    /// DER OCSP responses (same sources).
+    pub(crate) ocsp_responses: Vec<Vec<u8>>,
+}
+
+/// `adbe-revocationInfoArchival` (Adobe's signed attribute carrying the
+/// revocation data of PKCS#7 signatures).
+#[derive(der::Sequence)]
+struct RevocationInfoArchival {
+    #[asn1(context_specific = "0", optional = "true", tag_mode = "EXPLICIT")]
+    crl: Option<Vec<der::Any>>,
+    #[asn1(context_specific = "1", optional = "true", tag_mode = "EXPLICIT")]
+    ocsp: Option<Vec<der::Any>>,
+    #[asn1(context_specific = "2", optional = "true", tag_mode = "EXPLICIT")]
+    other: Option<der::Any>,
 }
 
 /// Verifies `signature` (from [`Document::signatures`](crate::Document::signatures))
 /// against the document bytes `data`.
 pub fn verify(data: &[u8], signature: &SignatureInfo) -> Result<VerificationReport> {
+    verify_detailed(data, signature).map(|(report, _)| report)
+}
+
+/// [`verify`], also returning the validation material found on the way.
+pub(crate) fn verify_detailed(data: &[u8], signature: &SignatureInfo) -> Result<(VerificationReport, Material)> {
+    let mut material = Material::default();
     let mut report = VerificationReport {
         digest_matches: false,
         signature_valid: false,
@@ -76,25 +122,28 @@ pub fn verify(data: &[u8], signature: &SignatureInfo) -> Result<VerificationRepo
         claimed_signing_time: None,
         timestamp: None,
         problems: Vec::new(),
+        trust: None,
     };
     let Some([first, second]) = signature.signed_ranges(data) else {
         report.problems.push("invalid byte range".into());
-        return Ok(report);
+        return Ok((report, material));
     };
     let token = parse_content_info(&signature.contents)?;
 
     if signature.sub_filter.as_deref() == Some("ETSI.RFC3161") {
         // Document timestamp: the token's imprint is the digest of the ranges.
-        let ts = verify_token(&token, Some(&[first, second]))?;
+        let ts = verify_token(&token, Some(&[first, second]), &mut material)?;
         report.digest_matches = ts.valid;
         report.signature_valid = ts.valid;
         report.signer = ts.authority.clone();
+        report.certificates = material.token_certificates.clone();
         report.timestamp = Some(ts);
-        return Ok(report);
+        return Ok((report, material));
     }
 
     let sd = signed_data(&token)?;
     report.certificates = certificates(&sd);
+    revocation_choices(&sd, &mut material);
     let info = sd
         .signer_infos
         .0
@@ -124,6 +173,18 @@ pub fn verify(data: &[u8], signature: &SignatureInfo) -> Result<VerificationRepo
                 .and_then(|v| v.to_der().ok())
                 .and_then(|der| Time::from_der(&der).ok())
                 .map(|t| t.to_system_time());
+            let archival = attrs
+                .iter()
+                .find(|a| a.oid == oid::ADBE_REVOCATION_ARCHIVAL)
+                .and_then(|a| a.values.iter().next())
+                .and_then(|v| v.decode_as::<RevocationInfoArchival>().ok());
+            if let Some(archival) = archival {
+                let der = |items: Option<Vec<der::Any>>| -> Vec<Vec<u8>> {
+                    items.into_iter().flatten().filter_map(|a| a.to_der().ok()).collect()
+                };
+                material.crls.extend(der(archival.crl));
+                material.ocsp_responses.extend(der(archival.ocsp));
+            }
             if let Some(cert) = &signer {
                 let signed = attrs.to_der().map_err(crypto_err)?;
                 report.signature_valid = check_signature(cert, info, &signed, digest).unwrap_or(false);
@@ -159,7 +220,7 @@ pub fn verify(data: &[u8], signature: &SignatureInfo) -> Result<VerificationRepo
     if let Some(any) = token_attr {
         let token: ContentInfo = any.decode_as().map_err(crypto_err)?;
         // The timestamp covers the signature value.
-        let ts = verify_token(&token, None)?;
+        let ts = verify_token(&token, None, &mut material)?;
         let expected = imprint_digest(&token)?.map(|d| d.digest(&[info.signature.as_bytes()]));
         let imprint_ok =
             expected.is_some_and(|e| tst_info(&token).is_ok_and(|t| t.message_imprint.hashed_message.as_bytes() == e));
@@ -174,7 +235,21 @@ pub fn verify(data: &[u8], signature: &SignatureInfo) -> Result<VerificationRepo
             .problems
             .push("byte range does not exclude exactly the signature value".into());
     }
-    Ok(report)
+    Ok((report, material))
+}
+
+/// Collects the CRLs and OCSP responses of a CMS `crls` field.
+fn revocation_choices(sd: &SignedData, material: &mut Material) {
+    use cms::revocation::RevocationInfoChoice;
+    for choice in sd.crls.iter().flat_map(|set| set.0.iter()) {
+        match choice {
+            RevocationInfoChoice::Crl(crl) => material.crls.extend(crl.to_der().ok()),
+            RevocationInfoChoice::Other(other) if other.other_format.oid == oid::RI_OCSP_RESPONSE => {
+                material.ocsp_responses.extend(other.other.to_der().ok());
+            }
+            RevocationInfoChoice::Other(_) => {}
+        }
+    }
 }
 
 /// Parses DER followed by zero padding (the reserved space).
@@ -226,27 +301,45 @@ fn check_signature(cert: &Certificate, info: &SignerInfo, message: &[u8], digest
     )
 }
 
-/// `true` if `parent` issued `child`: the names chain and `parent`'s key
-/// verifies `child`'s signature.
+/// `true` if `parent` issued `child`: the names chain (RFC 5280 7.1
+/// comparison) and `parent`'s key verifies `child`'s signature over its
+/// `tbsCertificate` as encoded.
 pub(crate) fn issued_by(child: &Certificate, parent: &Certificate) -> bool {
     let (c, p) = (child.x509(), parent.x509());
-    if c.tbs_certificate.issuer != p.tbs_certificate.subject {
+    if !super::path::names_match(&c.tbs_certificate.issuer, &p.tbs_certificate.subject) {
         return false;
     }
-    let (Ok(tbs), Ok(spki), Some(sig)) = (
-        c.tbs_certificate.to_der(),
-        parent.public_key_der(),
-        c.signature.as_bytes(),
-    ) else {
+    let (Some(tbs), Ok(spki), Some(sig)) = (child.tbs_bytes(), parent.public_key_der(), c.signature.as_bytes()) else {
         return false;
     };
-    let alg = c.signature_algorithm.oid;
+    verify_signed(&spki, c.signature_algorithm.oid, sig, tbs)
+}
+
+/// Verifies a signature whose algorithm identifier names the hash (as in
+/// certificates, CRLs and OCSP responses): RSA PKCS#1 v1.5 with SHA-1 or
+/// SHA-2, ECDSA with SHA-2.
+pub(crate) fn verify_signed(spki: &[u8], alg: const_oid::ObjectIdentifier, sig: &[u8], message: &[u8]) -> bool {
+    if alg == oid::SHA1_WITH_RSA {
+        use signature::Verifier;
+        use spki::DecodePublicKey;
+        let (Ok(key), Ok(sig)) = (
+            rsa::RsaPublicKey::from_public_key_der(spki),
+            rsa::pkcs1v15::Signature::try_from(sig),
+        ) else {
+            return false;
+        };
+        return rsa::pkcs1v15::VerifyingKey::<sha1::Sha1>::new(key)
+            .verify(message, &sig)
+            .is_ok();
+    }
     let digest = match alg {
         oid::SHA384_WITH_RSA => DigestAlgorithm::Sha384,
         oid::SHA512_WITH_RSA => DigestAlgorithm::Sha512,
-        _ => DigestAlgorithm::Sha256,
+        oid::SHA256_WITH_RSA => DigestAlgorithm::Sha256,
+        oid::ECDSA_SHA256 | oid::ECDSA_SHA384 | oid::ECDSA_SHA512 => DigestAlgorithm::Sha256, // named by `alg`
+        _ => return false,
     };
-    verify_with_key(&spki, alg, sig, &tbs, digest).unwrap_or(false)
+    verify_with_key(spki, alg, sig, message, digest).unwrap_or(false)
 }
 
 /// Verifies the signature value `sig` over `message` with the public key
@@ -304,11 +397,14 @@ fn imprint_digest(token: &ContentInfo) -> Result<Option<DigestAlgorithm>> {
 }
 
 /// Verifies a timestamp token: its own signature, and, when `ranges` is
-/// given, that its imprint is the digest of those ranges.
-fn verify_token(token: &ContentInfo, ranges: Option<&[&[u8]; 2]>) -> Result<TimestampReport> {
+/// given, that its imprint is the digest of those ranges. Its certificates
+/// and revocation data go to `material`.
+fn verify_token(token: &ContentInfo, ranges: Option<&[&[u8]; 2]>, material: &mut Material) -> Result<TimestampReport> {
     let info = tst_info(token)?;
     let sd = signed_data(token)?;
     let certs = certificates(&sd);
+    revocation_choices(&sd, material);
+    material.token_certificates.extend(certs.iter().cloned());
     let signer_info = sd
         .signer_infos
         .0
@@ -346,5 +442,6 @@ fn verify_token(token: &ContentInfo, ranges: Option<&[&[u8]; 2]>) -> Result<Time
         time: info.gen_time.to_system_time(),
         valid,
         authority,
+        trust: None,
     })
 }
