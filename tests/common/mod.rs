@@ -520,6 +520,88 @@ pub fn sample_form_with(compressed: bool, pathological: bool) -> Vec<u8> {
     if compressed { b.build_compressed() } else { b.build() }
 }
 
+/// A tagged one-page form: a `/Document` element holding a paragraph (MCID
+/// 0 of the page) and two `/Form` elements whose kids are the object
+/// references of a text field (`name`, object 10) and a check box (`check`,
+/// object 12, element without `/Pg`); a third widget (`plain`) has no
+/// structure element. With `classic` the page has `/StructParents 0` and
+/// the parent tree is one `/Nums` node; otherwise the page has no key yet
+/// and the tree has a `/Kids` leaf.
+pub fn tagged_form(classic: bool) -> Vec<u8> {
+    tagged_form_with(classic, "")
+}
+
+/// [`tagged_form`] with `name_extra` in the `name` widget.
+pub fn tagged_form_with(classic: bool, name_extra: &str) -> Vec<u8> {
+    let content = match classic {
+        true => "/P <</MCID 0>> BDC BT /F1 12 Tf 72 740 Td (Body) Tj ET EMC",
+        false => "BT /F1 12 Tf 72 740 Td (Body) Tj ET",
+    };
+    let mut b = text_document(&[content]);
+    let ap = b.add_stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 200 20]",
+        b"0 g 0 0 200 20 re f",
+    );
+    assert_eq!(ap, 6);
+    let (root, document) = (b.reserve(), b.reserve());
+    let paragraph = b.add("<< /Type /StructElem /S /P /P 8 0 R /Pg 5 0 R /K 0 >>");
+    let name = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [100 700 300 720] /AP << /N 6 0 R >> \
+         /StructParent 1 {name_extra} >>"
+    ));
+    let name_element = b.add(&format!(
+        "<< /Type /StructElem /S /Form /P 8 0 R /Pg 5 0 R /K << /Type /OBJR /Obj {name} 0 R /Pg 5 0 R >> >>"
+    ));
+    let check = b.add(
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (check) /V /Yes /AS /Yes /Rect [100 600 120 620] \
+         /AP << /N << /Yes 6 0 R /Off 6 0 R >> >> /StructParent 2 >>",
+    );
+    let check_element = b.add(&format!(
+        "<< /Type /StructElem /S /Form /P 8 0 R /K [<< /Type /OBJR /Obj {check} 0 R >>] >>"
+    ));
+    let plain =
+        b.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T (plain) /Rect [100 500 300 520] /AP << /N 6 0 R >> >>");
+    assert_eq!(
+        (root, document, paragraph, name, name_element, check, check_element),
+        (7, 8, 9, 10, 11, 12, 13)
+    );
+    let tree = match classic {
+        true => "<< /Nums [0 [9 0 R] 1 11 0 R 2 13 0 R] >>".to_owned(),
+        false => format!(
+            "<< /Kids [{} 0 R] >>",
+            b.add("<< /Limits [1 2] /Nums [1 11 0 R 2 13 0 R] >>")
+        ),
+    };
+    let kids = match classic {
+        true => "[9 0 R 11 0 R 13 0 R]",
+        false => "[11 0 R 13 0 R]",
+    };
+    b.set(
+        document,
+        &format!("<< /Type /StructElem /S /Document /P 7 0 R /K {kids} >>"),
+    );
+    b.set(
+        root,
+        &format!("<< /Type /StructTreeRoot /K 8 0 R /ParentTree {tree} /ParentTreeNextKey 3 >>"),
+    );
+    let struct_parents = if classic { "/StructParents 0" } else { "" };
+    b.set(
+        5,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> \
+             /Contents 4 0 R /Annots [10 0 R 12 0 R {plain} 0 R] {struct_parents} >>"
+        ),
+    );
+    b.set(
+        1,
+        &format!(
+            "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 7 0 R /MarkInfo << /Marked true >> \
+             /AcroForm << /Fields [10 0 R 12 0 R {plain} 0 R] >> >>"
+        ),
+    );
+    b.build()
+}
+
 /// Adds XMP metadata declaring PDF/A-2b and returns its object number, for
 /// the catalog's `/Metadata`. Only the declaration (the document is not
 /// otherwise conforming): enough for pdfrs to apply PDF/A's rules.

@@ -66,6 +66,7 @@ fn exercise(data: &[u8]) {
                 pdfrs::form::flatten_all_except(&doc, &[], &flatten),
                 pdfrs::form::flatten(&doc, &["address"], &flatten),
                 pdfrs::form::remove(&doc, &["Name", "address.city"], &flatten),
+                pdfrs::form::remove(&doc, &["name", "check"], &flatten),
             ];
             for result in results.into_iter().flatten() {
                 let reread = Document::parse(&result).expect("filled output parses");
@@ -176,6 +177,7 @@ fn seeds() -> Vec<Vec<u8>> {
         type0.build_compressed(),
         form,
         sample_form(false),
+        tagged_form(true),
         // Last: `embedded_program_seed_extracts_text` checks it.
         embedded.build(),
     ]

@@ -439,6 +439,122 @@ fn need_appearances_regenerates() {
     assert_eq!(page_text(&flatten(&stale, &["t"]).unwrap(), 0).trim(), "new");
 }
 
+fn object<'a>(doc: &Document<'a>, n: u32) -> pdfrs::Dict<'a> {
+    doc.resolve_dict(&Object::Reference(pdfrs::ObjId::new(n, 0))).unwrap()
+}
+
+fn reference(n: u32) -> Object<'static> {
+    Object::Reference(pdfrs::ObjId::new(n, 0))
+}
+
+/// The parent tree's entries (one flat `/Nums` node).
+fn parent_tree<'a>(doc: &Document<'a>) -> Vec<(i64, Object<'a>)> {
+    let root = object(doc, 7);
+    let tree = doc.resolve_dict(root.get("ParentTree").unwrap()).unwrap();
+    let Some(Ok(Object::Array(nums))) = tree.get("Nums").map(|n| doc.deref(n)) else {
+        panic!("no /Nums")
+    };
+    nums.chunks(2).map(|p| (p[0].as_i64().unwrap(), p[1].clone())).collect()
+}
+
+/// The `/PrintField` attributes of an element: role and checked state.
+fn print_field<'a>(doc: &Document<'a>, element: &pdfrs::Dict<'a>) -> (Vec<u8>, Option<Vec<u8>>) {
+    let a = doc.resolve_dict(element.get("A").unwrap()).unwrap();
+    assert_eq!(a.get_name("O"), Some(&b"PrintField"[..]));
+    (
+        a.get_name("Role").unwrap().to_vec(),
+        a.get_name("Checked").map(<[u8]>::to_vec),
+    )
+}
+
+#[test]
+fn flattening_keeps_the_structure_of_tagged_documents() {
+    let pdf = tagged_form(true);
+    let out = flatten(&pdf, &["name", "check", "plain"]).unwrap();
+    // The drawings are marked content of their /Form elements (MCIDs after
+    // the page's 0); the untagged widget is an artifact.
+    let page = content(&out, 0);
+    assert!(
+        page.contains("/Form <</MCID 1>> BDC\nq 1 0 0 1 100 700 cm /PdfrsFm1 Do Q\nEMC\n"),
+        "{page}"
+    );
+    assert!(
+        page.contains("/Form <</MCID 2>> BDC\nq 0.1 0 0 1 100 600 cm /PdfrsFm2 Do Q\nEMC\n"),
+        "{page}"
+    );
+    assert!(
+        page.contains("/Artifact BMC\nq 1 0 0 1 100 500 cm /PdfrsFm3 Do Q\nEMC\n"),
+        "{page}"
+    );
+    let doc = Document::parse(&out).unwrap();
+    // The elements hold the marked content instead of the widgets: an MCID
+    // on their /Pg, else a marked-content reference.
+    let name = object(&doc, 11);
+    assert_eq!(name.get("K"), Some(&Object::Integer(1)));
+    assert_eq!(print_field(&doc, &name), (b"tv".to_vec(), None));
+    let check = object(&doc, 13);
+    let mcr = doc.resolve_dict(check.get("K").unwrap()).unwrap();
+    assert_eq!(mcr.get_name("Type"), Some(&b"MCR"[..]));
+    assert_eq!(
+        (mcr.get("Pg"), mcr.get("MCID")),
+        (Some(&reference(5)), Some(&Object::Integer(2)))
+    );
+    assert_eq!(print_field(&doc, &check), (b"cb".to_vec(), Some(b"on".to_vec())));
+    // The page's parent-tree array maps the new MCIDs; the widgets' keys
+    // are gone.
+    assert_eq!(
+        parent_tree(&doc),
+        [(0, Object::Array(vec![reference(9), reference(11), reference(13)]))]
+    );
+    assert_eq!(object(&doc, 7).get("ParentTreeNextKey"), Some(&Object::Integer(3)));
+    // The text reads in order.
+    assert!(page_text(&out, 0).contains("Body"));
+}
+
+#[test]
+fn removing_fields_updates_the_structure() {
+    let pdf = tagged_form(true);
+    let doc = Document::parse(&pdf).unwrap();
+    // The element left empty leaves its parent; its key leaves the tree.
+    let out = form::remove(&doc, &["name"], &opts()).unwrap();
+    let reread = Document::parse(&out).unwrap();
+    assert_eq!(
+        object(&reread, 8).get("K"),
+        Some(&Object::Array(vec![reference(9), reference(13)]))
+    );
+    let keys: Vec<i64> = parent_tree(&reread).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(keys, [0, 2]);
+    assert_eq!(content(&out, 0), content(&pdf, 0));
+    // Every field: only the paragraph is left.
+    let out = form::remove(&doc, &["name", "check", "plain"], &opts()).unwrap();
+    let reread = Document::parse(&out).unwrap();
+    assert_eq!(object(&reread, 8).get("K"), Some(&reference(9)));
+    // A widget drawn as nothing (hidden) is removed from the structure too.
+    let out = flatten(&tagged_form_with(true, "/F 2"), &["name"]).unwrap();
+    let reread = Document::parse(&out).unwrap();
+    assert_eq!(
+        object(&reread, 8).get("K"),
+        Some(&Object::Array(vec![reference(9), reference(13)]))
+    );
+}
+
+#[test]
+fn pages_without_a_parent_tree_key_get_one() {
+    let pdf = tagged_form(false);
+    let out = flatten(&pdf, &["name"]).unwrap();
+    let doc = Document::parse(&out).unwrap();
+    // The next free key (ParentTreeNextKey 3), MCID 0; the tree is written
+    // as one flat node, without the widget's key 1.
+    let page = doc.page(0).unwrap();
+    assert_eq!(page.dict().get("StructParents"), Some(&Object::Integer(3)));
+    assert_eq!(object(&doc, 7).get("ParentTreeNextKey"), Some(&Object::Integer(4)));
+    assert_eq!(
+        parent_tree(&doc),
+        [(2, reference(13)), (3, Object::Array(vec![reference(11)]))]
+    );
+    assert!(content(&out, 0).contains("/Form <</MCID 0>> BDC\n"));
+}
+
 #[test]
 fn corpus_documents_can_be_flattened() {
     // Every corpus document (private ones included): flatten the whole form,
@@ -578,5 +694,16 @@ fn write_samples() {
         let flat = form::flatten_all_except(&doc, &[], &opts()).unwrap();
         std::fs::write(dir.join(format!("{n}.pdf")), &filled).unwrap();
         std::fs::write(dir.join(format!("{n}.flat.pdf")), &flat).unwrap();
+    }
+    // Tagged: 902 (page with a parent-tree key), 903 (without), each also
+    // with every field removed.
+    for (n, classic) in [(902, true), (903, false)] {
+        let pdf = tagged_form(classic);
+        let doc = Document::parse(&pdf).unwrap();
+        let flat = form::flatten_all_except(&doc, &[], &opts()).unwrap();
+        let removed = form::remove(&doc, &["name", "check", "plain"], &opts()).unwrap();
+        std::fs::write(dir.join(format!("{n}.pdf")), &pdf).unwrap();
+        std::fs::write(dir.join(format!("{n}.flat.pdf")), &flat).unwrap();
+        std::fs::write(dir.join(format!("{n}.removed.pdf")), &removed).unwrap();
     }
 }

@@ -17,6 +17,7 @@ mod appearance;
 mod fill;
 mod flatten;
 mod read;
+mod structure;
 
 pub use crate::appearance::truetype::TrueTypeFont;
 pub use fill::{AppearanceMode, FillOptions, fill, fill_appended, reset, reset_appended};
