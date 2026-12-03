@@ -10,9 +10,11 @@
 //! JavaScript: calculated fields (`/CO`) are not recomputed and formatting
 //! actions (`/AA`) are not applied. XFA form data is not read.
 
+mod appearance;
 mod fill;
 mod read;
 
+pub use crate::appearance::truetype::TrueTypeFont;
 pub use fill::{AppearanceMode, FillOptions, fill, fill_appended};
 
 use crate::document::Document;

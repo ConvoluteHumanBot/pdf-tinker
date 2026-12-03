@@ -364,6 +364,12 @@ fn form_filling_api() {
     use pdfrs::form::{self, AppearanceMode, FieldValue, FillOptions};
     let options = FillOptions::default().with_appearances(AppearanceMode::NeedAppearances);
     let _: AppearanceMode = options.appearances;
+    let _: Option<form::TrueTypeFont> = options.font.clone();
+    let _: bool = options.fill_read_only;
+    let _ = FillOptions::default().with_fill_read_only(true);
+    let _ = |bytes: Vec<u8>| -> pdfrs::Result<FillOptions> {
+        Ok(FillOptions::default().with_font(form::TrueTypeFont::from_bytes(bytes)?))
+    };
     let _ = [AppearanceMode::Generate, AppearanceMode::NeedAppearances];
     let _ = |doc: &Document<'_>, values: &[(&str, FieldValue)]| -> pdfrs::Result<Vec<u8>> {
         form::fill(doc, values, &options)

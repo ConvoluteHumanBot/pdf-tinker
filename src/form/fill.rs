@@ -8,10 +8,11 @@
 
 use std::collections::HashSet;
 
-use super::FieldValue;
+use super::appearance::{self, Job, Shown};
 use super::read;
-use super::{FieldFlags, FieldType};
+use super::{FieldFlags, FieldType, FieldValue};
 use crate::acroform::{self, DocMdpPermissions, Field};
+use crate::appearance::truetype::TrueTypeFont;
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::object::{Dict, Name, Object};
@@ -27,8 +28,21 @@ pub enum AppearanceMode {
     /// filled field (default). Needed for PDF/A and for viewers that do not
     /// build appearances themselves.
     ///
-    /// Not implemented yet: filling a text or choice field in this mode is
-    /// an [`Error::Unsupported`].
+    /// The text is drawn with the field's font (`/DA`) when pdfrs can use
+    /// it: a simple font with WinAnsiEncoding and widths that is not a
+    /// subset, or non-embedded Helvetica or Courier. Otherwise, or for
+    /// characters outside WinAnsiEncoding, with [`FillOptions::font`],
+    /// embedded once for all fields; without one, an [`Error::FormField`].
+    ///
+    /// Layout follows the field: alignment (`/Q`), multiline (wrapped,
+    /// top-aligned), comb (one character per cell), list boxes (rows from
+    /// `/TI`, selected rows highlighted), password (`*`), background and
+    /// border (`/MK`, `/BS`), rotation (`/MK /R`). An automatic size (`0`
+    /// in `/DA`) is the largest that fits (multiline and list boxes: at
+    /// most 12 points), at least 4 points. Text that does not fit (at the
+    /// `/DA` size, or at 4 points) is refused with an [`Error::FormField`],
+    /// never cut, as for visible signatures. List boxes show the rows that
+    /// fit from `/TI` on: the others are scrolled, not cut.
     #[default]
     Generate,
     /// The widgets keep their old appearance and the AcroForm's
@@ -42,18 +56,38 @@ pub enum AppearanceMode {
 ///
 /// `#[non_exhaustive]`: build it with [`FillOptions::default`] and the
 /// `with_*` methods.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct FillOptions {
     /// How text and choice fields get their appearance. Default:
     /// [`AppearanceMode::Generate`].
     pub appearances: AppearanceMode,
+    /// The font for generated appearances whose field font cannot draw the
+    /// text (see [`AppearanceMode::Generate`]). Embedded once, as a subset
+    /// when its license allows, in the form PDF/A requires. Default: none.
+    pub font: Option<TrueTypeFont>,
+    /// Whether read-only fields ([`FieldFlags::READ_ONLY`]) may be filled.
+    /// Default: `false`, they are refused ([`Error::FormField`]).
+    pub fill_read_only: bool,
 }
 
 impl FillOptions {
     /// Sets how text and choice fields get their appearance.
     pub fn with_appearances(mut self, mode: AppearanceMode) -> Self {
         self.appearances = mode;
+        self
+    }
+
+    /// Sets the font for generated appearances (see [`FillOptions::font`]).
+    pub fn with_font(mut self, font: TrueTypeFont) -> Self {
+        self.font = Some(font);
+        self
+    }
+
+    /// Sets whether read-only fields may be filled (see
+    /// [`FillOptions::fill_read_only`]).
+    pub fn with_fill_read_only(mut self, allow: bool) -> Self {
+        self.fill_read_only = allow;
         self
     }
 }
@@ -84,9 +118,8 @@ impl FillOptions {
 ///
 /// Push buttons have no value and signature fields are filled by signing:
 /// both are refused, like unknown names and values of the wrong kind
-/// ([`Error::FormField`], naming the field). Read-only fields
-/// ([`FieldFlags::READ_ONLY`]) can be filled: the flag stops users, not
-/// programs.
+/// ([`Error::FormField`], naming the field). So are read-only fields
+/// ([`FieldFlags::READ_ONLY`]) unless [`FillOptions::fill_read_only`] is set.
 ///
 /// Refused documents: certified with no changes allowed (DocMDP P = 1,
 /// [`Error::NotPermitted`]), fields locked by a signature (FieldMDP,
@@ -124,7 +157,7 @@ fn update<'d, 'a>(
     let mut update = IncrementalUpdate::new(doc)?;
     let fields = acroform::fields(doc)?;
     let mut seen = HashSet::new();
-    let mut needs_appearance = false;
+    let mut jobs = Vec::new();
     for (name, value) in values {
         let err = |reason| Error::FormField {
             field: (*name).to_owned(),
@@ -140,15 +173,12 @@ fn update<'d, 'a>(
         if acroform::is_locked(doc, name)? {
             return Err(Error::NotPermitted("a field is locked by a signature (FieldMDP)"));
         }
-        needs_appearance |= fill_field(doc, &mut update, field, value, &err)?;
+        jobs.extend(fill_field(doc, &mut update, field, value, options, &err)?);
     }
-    if needs_appearance {
+    if !jobs.is_empty() {
         match options.appearances {
             AppearanceMode::Generate => {
-                return Err(Error::Unsupported(
-                    "generated appearances for text and choice fields (not implemented yet: \
-                     use AppearanceMode::NeedAppearances)",
-                ));
+                appearance::generate(doc, &mut update, acroform.as_ref(), jobs, options.font.as_ref())?;
             }
             AppearanceMode::NeedAppearances => {
                 set_need_appearances(doc, &mut update, &catalog, acroform_obj, acroform)?;
@@ -158,39 +188,48 @@ fn update<'d, 'a>(
     Ok(update)
 }
 
-/// Puts `value` in the field. Returns whether its widgets need a new
-/// appearance (text and choice fields).
-fn fill_field<'a>(
+/// Puts `value` in the field. Returns the appearance job of text and choice
+/// fields, whose widgets need a new appearance.
+fn fill_field<'f, 'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
-    field: &Field<'a>,
+    field: &'f Field<'a>,
     value: &FieldValue,
+    options: &FillOptions,
     err: &dyn Fn(&'static str) -> Error,
-) -> Result<bool> {
+) -> Result<Option<Job<'f, 'a>>> {
     let flags = read::flags(doc, field);
     let field_type = read::field_type(field.field_type.as_deref(), flags).ok_or_else(|| err("unknown field type"))?;
+    if flags.contains(FieldFlags::READ_ONLY) && !options.fill_read_only {
+        return Err(err(
+            "the field is read-only: set FillOptions::fill_read_only to fill it",
+        ));
+    }
     let id = field
         .id
         .ok_or_else(|| err("the field is a direct object (not supported)"))?;
     let mut dict = field.dict.clone();
-    let text_like = match field_type {
-        FieldType::Text => {
-            set_text(doc, field, &mut dict, flags, value, err)?;
-            true
-        }
+    let shown = match field_type {
+        FieldType::Text => Some(set_text(doc, field, &mut dict, flags, value, err)?),
         FieldType::CheckBox | FieldType::RadioButton => {
             set_state(doc, update, field, &mut dict, field_type, flags, value, err)?;
-            false
+            None
         }
         FieldType::ComboBox | FieldType::ListBox => {
-            set_choices(doc, field, &mut dict, field_type, flags, value, err)?;
-            true
+            Some(set_choices(doc, field, &mut dict, field_type, flags, value, err)?)
         }
         FieldType::PushButton => return Err(err("push buttons have no value")),
         FieldType::Signature => return Err(err("signature fields are filled by signing")),
     };
-    update.set(id, Object::Dictionary(dict));
-    Ok(text_like)
+    update.set(id, Object::Dictionary(dict.clone()));
+    Ok(shown.map(|shown| Job {
+        field,
+        id,
+        dict,
+        field_type,
+        flags,
+        shown,
+    }))
 }
 
 fn key(k: &str) -> Name<'static> {
@@ -214,8 +253,8 @@ fn set_text<'a>(
     flags: FieldFlags,
     value: &FieldValue,
     err: &dyn Fn(&'static str) -> Error,
-) -> Result<()> {
-    match value {
+) -> Result<Shown> {
+    let shown = match value {
         FieldValue::Text(text) => {
             if !flags.contains(FieldFlags::MULTILINE) && text.contains(['\n', '\r']) {
                 return Err(err("line breaks in a single-line text field"));
@@ -228,13 +267,17 @@ fn set_text<'a>(
                 return Err(err("the text is longer than the field's /MaxLen"));
             }
             dict.insert(key("V"), text_string(text));
+            text.clone()
         }
-        FieldValue::None => clear(field, dict, "V", text_string("")),
+        FieldValue::None => {
+            clear(field, dict, "V", text_string(""));
+            String::new()
+        }
         _ => return Err(err("a text field takes FieldValue::Text")),
-    }
+    };
     // The rich-text value would contradict the new plain one.
     dict.remove("RV");
-    Ok(())
+    Ok(Shown::Text(shown))
 }
 
 fn set_choices<'a>(
@@ -245,7 +288,7 @@ fn set_choices<'a>(
     flags: FieldFlags,
     value: &FieldValue,
     err: &dyn Fn(&'static str) -> Error,
-) -> Result<()> {
+) -> Result<Shown> {
     let wanted: Vec<&str> = match value {
         FieldValue::Choices(items) => items.iter().map(String::as_str).collect(),
         FieldValue::Text(text) => vec![text.as_str()],
@@ -292,7 +335,18 @@ fn set_choices<'a>(
     } else {
         dict.remove("I");
     }
-    Ok(())
+    Ok(match field_type {
+        FieldType::ListBox => Shown::List {
+            items: options.into_iter().map(|o| o.display).collect(),
+            selected: indices,
+        },
+        // A combo box shows the selected item's text, or the typed text.
+        _ => Shown::Text(match (indices.first(), exports.first()) {
+            (Some(&i), _) => options[i].display.clone(),
+            (None, Some(typed)) => typed.clone(),
+            (None, None) => String::new(),
+        }),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -364,7 +418,7 @@ fn set_state<'a>(
 /// Changed indirect widgets are rewritten; direct ones change inside their
 /// `/Kids` array (rewritten, or the field's own copy in `dict`). A field
 /// merged with its widget is `dict` itself.
-fn update_widgets<'a>(
+pub(super) fn update_widgets<'a>(
     doc: &Document<'a>,
     update: &mut IncrementalUpdate<'_, 'a>,
     field: &Field<'a>,

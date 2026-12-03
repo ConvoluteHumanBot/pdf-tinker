@@ -15,7 +15,8 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 
 /// A TrueType font (`.ttf`) for the text of a visible signature
-/// (`sign::Appearance::with_font`).
+/// (`sign::Appearance::with_font`) or of filled form fields
+/// (`form::FillOptions::with_font`).
 ///
 /// The font is embedded in the document, so the text looks the same in
 /// every viewer and the appearance can conform to PDF/A. Only the glyphs
