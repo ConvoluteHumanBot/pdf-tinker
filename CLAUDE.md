@@ -76,7 +76,11 @@ src/
 │                     signing and form filling: text.rs (Helvetica widths, word wrap, automatic size),
 │                     truetype.rs (TrueTypeFont: own sfnt reader + subsetter, separate from the stable
 │                     font/), embed.rs (Type0/CIDFontType2 embedding for PDF/A), pdfa.rs (PDF/A
-│                     declaration from the XMP metadata, pdfaid:part), mod.rs (rotation)
+│                     and PDF/UA declarations from the XMP metadata, pdfaid:part / pdfuaid:part), mod.rs
+│                     (rotation)
+├── tagged.rs         (feature `sign` or `form`, crate-internal) widgets in the logical structure of tagged
+│                     PDFs (structure tree load/write, new /Form elements, /Tabs /S), shared by form
+│                     editing and signing
 ├── form/             (feature `form`, not default) mod.rs: public types (FormField, FieldType, FieldValue,
 │                     FieldFlags, ChoiceOption, FieldWidget) + Document::form_fields; read.rs: reading
 │                     (inherited attributes, lenient values, widget pages); fill.rs: form::fill /
@@ -87,7 +91,11 @@ src/
 │                     flatten_all_except / remove (+ _appended), FlattenOptions: appearances drawn into
 │                     the page content (12.5.5 placement, /OC), fields and widgets removed from the tree,
 │                     /Annots and /CO; structure.rs: logical structure of flattened/removed widgets (marked
-│                     content + PrintField in their /Form elements, parent tree)
+│                     content + PrintField in their /Form elements, parent tree; on top of tagged.rs);
+│                     create.rs: form::add_fields (+ _appended), NewField / NewWidget / AddOptions /
+│                     Color / Alignment / ButtonStyle: new fields (parents by dotted names), widgets on
+│                     pages, generated appearances (buttons drawn with paths), /DR Helvetica, structure
+│                     elements in tagged PDFs
 └── sign/             (feature `sign`) prepare.rs: field/widget/Sig dict with /Contents placeholder and
                       /ByteRange, certification (DocMDP), DocTimeStamp; PreparedSignature borrows the
                       original bytes and owns only the new revision; appearance.rs: visible-signature
@@ -199,7 +207,8 @@ Next (see the README roadmap):
   - **Never modify the original bytes.** Updates only append.
   - **The new xref section matches the kind of the newest one.**
   - **Repaired documents are refused.**
-  - **Only these objects are touched:** the target page(s) (or their `/Annots` arrays; each page once, however many widgets it gets), the AcroForm (or its `/Fields` array) and the catalog (only when the AcroForm is created or direct). When filling an existing field: the field, its widgets (only with an appearance) and the AcroForm/catalog only if `/SigFlags` change.
+  - **Only these objects are touched:** the target page(s) (or their `/Annots` arrays; each page once, however many widgets it gets), the AcroForm (or its `/Fields` array) and the catalog (only when the AcroForm is created or direct). When filling an existing field: the field, its widgets (only with an appearance) and the AcroForm/catalog only if `/SigFlags` change. In tagged documents a new field's visible widgets also touch the structure tree root, the document element (or root), the parent tree and the page (`/Tabs /S`); invisible signatures and document timestamps do not.
+  - **Tagged and PDF/UA documents (maintainer, 2026-12-03):** visible widgets of new signature fields get a `/Form` structure element; `SignOptions::tooltip` (`/TU`) is required for visible new fields in PDF/UA documents (refused with `create_field = false`). veraPDF PDF/UA-1: no new failure on the tagged corpus. pyHanko's default policy rates an earlier approval's later revision OTHER when the structure changes (open proposal in `EDITING.md`).
   - **Checked on the corpus** (`corpus_documents_can_be_signed`: signs every document and checks parse, original-bytes prefix, whole-file coverage and unchanged text) and against MuPDF and pypdf (all corpus documents open without repair or warnings).
 - [x] Signing backend (feature `pades`, approved 2026-12-01): RustCrypto pure-Rust crates, chosen because the machine has no usable C toolchain for ring/aws-lc/openssl and for safety. These are the stable generation (`cms` 0.2, `der` 0.7, `x509-cert` 0.2, `rsa` 0.9, `p256`/`p384` 0.13, `sha2` 0.10); migrate when `cms` 0.3 is final.
   - **Signing:** PAdES B-B/B-T/B-LT/B-LTA, PKCS#7.
@@ -237,7 +246,7 @@ Next (see the README roadmap):
   - **`appearance/truetype.rs`** (was `sign::truetype`): written from the OpenType spec, independent of the stable `font/` module (whose sfnt reader only serves extraction). Reads head/hhea/maxp/hmtx/loca/glyf/cmap (format 12, then 4)/OS/2/post/name; refuses CFF (`OTTO`), `.ttc`, fonts without a Unicode cmap, and `fsType` restricted-license (bit 1 alone) or bitmap-only (bit 9). The subset keeps the glyphs used + `.notdef` + composite components, renumbered in order (composite glyph indices patched), long `loca`, tables head/hhea/maxp/hmtx/loca/glyf + cvt/fpgm/prep/OS/2 + post v3, checksums and `checkSumAdjustment`; no `cmap` (not used by a CIDFontType2 with Identity).
   - **PDF objects (`appearance/embed.rs`, `embed_font`):** Type0 `Identity-H` → CIDFontType2 `/CIDToGIDMap /Identity` (CID = new glyph id), `/W` from `hmtx` rounded to integers (the same widths drive the layout), FontDescriptor (Flags 4, metrics from hhea/OS/2), `/FontFile2` + `/Length1`, `/CIDSet` for subsets, `/ToUnicode`. Subset tag: FNV of name + glyphs (deterministic). `fsType` bit 8 (no subsetting) → whole program, original glyph ids, no tag, no CIDSet. Written once per signature (`appearance::Shared`, with the image). Missing glyph → `Error::MissingGlyph(c)` (PDF/A forbids `.notdef`); file read failure → `Error::Io`.
   - **Checks:** synthetic font in `tests/common/test_font.rs` (shared with the unit tests via `#[path]`, so CI needs no system fonts); damaged-font mutation test (never panics). Manually with DejaVu Sans and Arial: MuPDF renders Italian, Polish, Czech, Hungarian, Greek and Cyrillic correctly, FreeType loads every subset, and text extracted after `bake()` matches through our ToUnicode.
-  - **PDF/A (veraPDF 1.30.4, 2026-12-03):** a synthetic PDF/A-2b base (`pdfa_document` in `tests/pades.rs`) stays conformant after an invisible signature, a visible one with the test font, and a visible one with DejaVu Sans + JPEG at B-LT. No rule beyond the declared part/level fails under 2u/3b/3u either, so the ToUnicode maps satisfy level U. In a document that declares PDF/A, appearance text without `Appearance::font` is refused (`InvalidInput`): pdfrs bundles no font program and never writes a non-conforming appearance (maintainer, 2026-12-03; the same rule as form filling). Re-run: `write_samples` with `PDFRS_PADES_OUT`, `PDFRS_PDFA_ICC=<sRGB .icc>` and optionally `PDFRS_PDFA_FONT=<.ttf>`, then `verapdf --flavour 2b <dir>/pdfa_*.pdf`. veraPDF runs only as an external tool (portable JRE + veraPDF under `~/tools` in WSL).
+  - **PDF/A (veraPDF 1.30.4, 2026-12-03):** a synthetic PDF/A-2b base (`pdfa_document` in `tests/pades.rs`) stays conformant after an invisible signature, a visible one with the test font, and a visible one with DejaVu Sans + JPEG at B-LT. No rule beyond the declared part/level fails under 2u/3b/3u either, so the ToUnicode maps satisfy level U. In a document that declares PDF/A, appearance text without `Appearance::font` is refused (`InvalidInput`): pdfrs bundles no font program and never writes a non-conforming appearance (maintainer, 2026-12-03; the same rule as form filling). Documents declaring PDF/UA (`pdfuaid:part`) follow the same font rule (ISO 14289-1 7.21.4.1; maintainer, 2026-12-03). Re-run: `write_samples` with `PDFRS_PADES_OUT`, `PDFRS_PDFA_ICC=<sRGB .icc>` and optionally `PDFRS_PDFA_FONT=<.ttf>`, then `verapdf --flavour 2b <dir>/pdfa_*.pdf`. veraPDF runs only as an external tool (portable JRE + veraPDF under `~/tools` in WSL).
   - **Not supported yet:** CFF/OTF, `.ttc`, shaping (Arabic, Hebrew, Indic), CJK line breaking (no spaces), no deflate encoder (font streams are stored uncompressed).
 - [x] Certificate trust validation (maintainer's decisions, 2026-12-03: caller-supplied roots only; offline + pluggable fetching, no HTTP in pdfrs; ETSI EN 319 102-1 time model; OCSP parsing with RustCrypto `x509-ocsp` 0.2.1, added to `pades`).
   - **API:** `ValidationContext` (roots, intermediates, extra validation data, `RevocationFetcher`, time, `RevocationChecking` Required/IfAvailable/Off) → `pades::validate` / `Document::validate_signatures`; `VerificationReport::trust` and `TimestampReport::trust` hold a `TrustReport` (status, chain with per-certificate `RevocationStatus`, validation time, issues). `verify_signatures` is unchanged (`trust: None`).
@@ -267,7 +276,8 @@ Next (see the README roadmap):
     - **Checked:** MuPDF renders of every corpus page are pixel-identical before and after flattening; pypdf strict reads every result without warnings.
     - **Fix shared with filling:** clearing a field needs no font.
   - **Step 8 merged (PR #7):** tagged documents keep their structure. A flattened widget's `/Form` element holds the drawing as marked content (MCID in the page's parent-tree entry) with `/PrintField` attributes; untagged widgets are drawn as artifacts; removed widgets (and elements left empty) leave the tree. veraPDF PDF/UA-1: no new failures on synthetic and tagged corpus documents. Not handled: a changed parent tree is rewritten as one flat node, stale `/IDTree` entries stay, a direct `/StructTreeRoot` counts as untagged.
-  - **Not done yet:** adding fields, writing rich text.
+  - **Step 9 merged (PR #8):** adding fields (`form::add_fields`): text, check box, radio buttons, combo and list box, empty signature field (push buttons not supported); dotted names add missing parents; values checked as when filling; appearances generated (Helvetica or a caller font, PDF/A and PDF/UA rules as for filling; buttons drawn with paths, no font); tagged documents get a `/Form` element per widget and `/Tabs /S`. Refused in certified documents and for FieldMDP-locked names. Checked: every corpus document gets new fields with its text unchanged; pypdf and PyMuPDF read them back; veraPDF PDF/UA-1 adds only the non-embedded Helvetica rule. **PDF/UA:** documents declaring it (XMP `pdfuaid:part`) follow PDF/A's font rule in filling, flattening, adding fields and visible signatures (ISO 14289-1 7.21.4.1), and new visible fields need a tooltip.
+  - **Not done yet:** push buttons, writing rich text.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
