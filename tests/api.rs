@@ -392,6 +392,27 @@ fn form_filling_api() {
     assert_eq!(e.to_string(), "form field \"a.b\": no field with this name");
 }
 
+#[cfg(feature = "form")]
+#[test]
+fn form_flattening_api() {
+    use pdfrs::form::{self, FlattenOptions};
+    type Op = fn(&Document<'_>, &[&str], &FlattenOptions) -> pdfrs::Result<Vec<u8>>;
+    let _: [Op; 6] = [
+        form::flatten,
+        form::flatten_appended,
+        form::flatten_all_except,
+        form::flatten_all_except_appended,
+        form::remove,
+        form::remove_appended,
+    ];
+    let options = FlattenOptions::default().with_remove_xfa(true);
+    let _: bool = options.remove_xfa;
+    let _: Option<form::TrueTypeFont> = options.font.clone();
+    let _ = |bytes: Vec<u8>| -> pdfrs::Result<FlattenOptions> {
+        Ok(FlattenOptions::default().with_font(form::TrueTypeFont::from_bytes(bytes)?))
+    };
+}
+
 #[cfg(feature = "pades")]
 #[test]
 fn trust_validation_api() {

@@ -1,0 +1,582 @@
+//! Flattening and removing form fields (`form::flatten`,
+//! `form::flatten_all_except`, `form::remove`).
+
+mod common;
+
+use common::*;
+use pdfrs::form::{self, FieldValue, FillOptions, FlattenOptions};
+use pdfrs::sign::{DocMdpPermissions, SignOptions};
+use pdfrs::{Document, Error, Object};
+
+fn opts() -> FlattenOptions {
+    FlattenOptions::default()
+}
+
+fn flatten(pdf: &[u8], names: &[&str]) -> pdfrs::Result<Vec<u8>> {
+    form::flatten(&Document::parse(pdf).unwrap(), names, &opts())
+}
+
+fn names(pdf: &[u8]) -> Vec<String> {
+    let fields = Document::parse(pdf).unwrap().form_fields().unwrap();
+    fields.into_iter().map(|f| f.name).collect()
+}
+
+/// The decoded content of page `index`.
+fn content(pdf: &[u8], index: usize) -> String {
+    let doc = Document::parse(pdf).unwrap();
+    let page = doc.page(index).unwrap();
+    String::from_utf8_lossy(&doc.page_content(&page).unwrap()).into_owned()
+}
+
+/// The text of page `index`.
+fn page_text(pdf: &[u8], index: usize) -> String {
+    let doc = Document::parse(pdf).unwrap();
+    pdfrs::text::TextExtractor::new(&doc).page_text(index).unwrap()
+}
+
+/// The number of entries in page `index`'s `/Annots`.
+fn annots(pdf: &[u8], index: usize) -> usize {
+    let doc = Document::parse(pdf).unwrap();
+    let page = doc.page(index).unwrap();
+    match page.dict().get("Annots").map(|a| doc.deref(a)) {
+        Some(Ok(Object::Array(items))) => items.len(),
+        _ => 0,
+    }
+}
+
+fn reason(result: pdfrs::Result<Vec<u8>>) -> &'static str {
+    match result {
+        Err(Error::FormField { reason, .. }) => reason,
+        other => panic!("expected a FormField error, got {:?}", other.map(|v| v.len())),
+    }
+}
+
+/// One page ("Body") whose widgets are `widgets` (merged field and widget
+/// dictionaries, listed in the AcroForm and the page's `/Annots`); `extra`
+/// objects are added first (numbered from 6), for appearance streams.
+fn widget_document(extra: &[(&str, &[u8])], widgets: &[&str]) -> Vec<u8> {
+    let mut b = text_document(&["BT /F1 12 Tf 72 740 Td (Body) Tj ET"]);
+    for (dict, data) in extra {
+        b.add_stream(dict, data);
+    }
+    let refs: Vec<String> = widgets.iter().map(|w| format!("{} 0 R", b.add(w))).collect();
+    b.set(
+        5,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> \
+             /Contents 4 0 R /Annots [{}] >>",
+            refs.join(" ")
+        ),
+    );
+    b.set(
+        1,
+        &format!(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{}] /DA (/Helv 0 Tf 0 g) >> >>",
+            refs.join(" ")
+        ),
+    );
+    b.build()
+}
+
+#[test]
+fn flattening_draws_the_appearance_into_the_page() {
+    let pdf = sample_form_with(false, false);
+    // `Name` has a value but no appearance: one is generated first.
+    assert!(!page_text(&pdf, 0).contains("Ada Lovelace"));
+    let out = flatten(&pdf, &["Name"]).unwrap();
+    assert!(out.starts_with(&pdf), "the original bytes are kept");
+    assert!(!Document::parse(&out).unwrap().is_repaired());
+    // The field is gone, the others are left.
+    let left = names(&out);
+    assert!(!left.contains(&"Name".to_owned()));
+    assert_eq!(left.len(), names(&pdf).len() - 1);
+    assert_eq!(annots(&out, 0), annots(&pdf, 0) - 1);
+    // Its text is page content now: text extraction reads it.
+    assert!(page_text(&out, 0).contains("Ada Lovelace"));
+    assert!(page_text(&out, 0).contains("Application form"));
+    // The original content is wrapped in q ... Q; the appearance follows.
+    let page = content(&out, 0);
+    assert!(page.starts_with("q\n"), "{page}");
+    assert!(page.contains("Q\nq 1 0 0 1 100 700 cm /PdfrsFm1 Do Q\n"), "{page}");
+
+    // A filled field: its new appearance is drawn.
+    let doc = Document::parse(&pdf).unwrap();
+    let filled = form::fill(
+        &doc,
+        &[("Name", FieldValue::Text("Grace Hopper".into()))],
+        &FillOptions::default(),
+    )
+    .unwrap();
+    let out = flatten(&filled, &["Name"]).unwrap();
+    assert!(page_text(&out, 0).contains("Grace Hopper"));
+}
+
+#[test]
+fn a_name_covers_the_fields_below_it() {
+    let pdf = sample_form_with(false, false);
+    let out = flatten(&pdf, &["address"]).unwrap();
+    let left = names(&out);
+    assert!(!left.iter().any(|n| n.starts_with("address")), "{left:?}");
+    // The parent left without children goes from /Fields too.
+    let doc = Document::parse(&out).unwrap();
+    let acroform = doc
+        .resolve_dict(doc.catalog().unwrap().get("AcroForm").unwrap())
+        .unwrap();
+    let Some(Object::Array(fields)) = acroform.get("Fields") else {
+        panic!("no /Fields")
+    };
+    assert_eq!(fields.len(), 8);
+    assert!(page_text(&out, 0).contains("Torino"));
+    assert_eq!(annots(&out, 0), annots(&pdf, 0) - 2);
+    // One child only: the parent stays, with the other child.
+    let out = flatten(&pdf, &["address.city"]).unwrap();
+    assert!(names(&out).contains(&"address.street".to_owned()));
+    assert!(!names(&out).contains(&"address.city".to_owned()));
+}
+
+#[test]
+fn flattening_everything_but_some_fields() {
+    let pdf = sample_form_with(true, false);
+    let doc = Document::parse(&pdf).unwrap();
+    // Signature fields are always kept.
+    let out = form::flatten_all_except(&doc, &["Name"], &opts()).unwrap();
+    assert_eq!(names(&out), ["Name", "sig"]);
+    let out = form::flatten_all_except(&doc, &[], &opts()).unwrap();
+    assert_eq!(names(&out), ["sig"]);
+    assert_eq!(annots(&out, 1), 0);
+    // The page-2 text field shows its stream value.
+    assert!(page_text(&out, 1).contains("Line 1 Line 2"), "{}", page_text(&out, 1));
+    // Unknown names to keep are an error.
+    assert_eq!(
+        reason(form::flatten_all_except(&doc, &["nope"], &opts())),
+        "no field with this name"
+    );
+    // The revision alone appends to the original.
+    let appended = form::flatten_all_except_appended(&doc, &[], &opts()).unwrap();
+    assert_eq!([&pdf[..], &appended[..]].concat(), out);
+}
+
+#[test]
+fn nothing_to_flatten() {
+    let pdf = sample_form(false);
+    let doc = Document::parse(&pdf).unwrap();
+    assert_eq!(form::flatten(&doc, &[], &opts()).unwrap(), pdf);
+    assert!(form::flatten_appended(&doc, &[], &opts()).unwrap().is_empty());
+    assert!(form::remove_appended(&doc, &[], &opts()).unwrap().is_empty());
+    // Only signature fields: nothing for flatten_all_except.
+    let only_sig = document_with_empty_signature_fields(&[("Sig1", [10.0, 10.0, 110.0, 60.0], "")], false);
+    let doc = Document::parse(&only_sig).unwrap();
+    assert_eq!(form::flatten_all_except(&doc, &[], &opts()).unwrap(), only_sig);
+}
+
+#[test]
+fn button_states_hidden_widgets_and_optional_content() {
+    // 6: an appearance (10 x 10 box) for every widget; 7: an optional
+    // content group.
+    let ap = (
+        "/Type /XObject /Subtype /Form /BBox [0 0 10 10]",
+        &b"0 g 0 0 10 10 re f"[..],
+    );
+    let ocg = ("/Type /OCG /Name (Layer)", &b""[..]);
+    let pdf = widget_document(
+        &[ap, ocg],
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (on) /V /Yes /AS /Yes /Rect [100 700 112 712] \
+             /AP << /N << /Yes 6 0 R /Off 6 0 R >> >> >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (hidden) /F 2 /V /Yes /AS /Yes /Rect [100 600 112 612] \
+             /AP << /N << /Yes 6 0 R /Off 6 0 R >> >> >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (layer) /OC 7 0 R /V /Yes /AS /Yes /Rect [100 500 110 510] \
+             /AP << /N << /Yes 6 0 R >> >> >>",
+            // No state selected among several: nothing to draw.
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (nostate) /Rect [100 400 110 410] \
+             /AP << /N << /Yes 6 0 R /Off 6 0 R >> >> >>",
+        ],
+    );
+    let doc = Document::parse(&pdf).unwrap();
+    let out = form::flatten_all_except(&doc, &[], &opts()).unwrap();
+    assert!(names(&out).is_empty());
+    assert_eq!(annots(&out, 0), 0);
+    let page = content(&out, 0);
+    // The 10 x 10 box fitted to the 12 x 12 rectangle.
+    assert!(page.contains("q 1.2 0 0 1.2 100 700 cm /PdfrsFm1 Do Q\n"), "{page}");
+    // The hidden widget and the one without a state are not drawn.
+    assert!(!page.contains(" 600 cm") && !page.contains(" 400 cm"), "{page}");
+    // Optional content: drawn inside the widget's group.
+    assert!(
+        page.contains("/OC /PdfrsOC1 BDC\nq 1 0 0 1 100 500 cm /PdfrsFm2 Do Q\nEMC\n"),
+        "{page}"
+    );
+    let reread = Document::parse(&out).unwrap();
+    let resources = reread.page(0).unwrap().resources().unwrap().clone();
+    let properties = reread.resolve_dict(resources.get("Properties").unwrap()).unwrap();
+    assert_eq!(
+        properties.get("PdfrsOC1"),
+        Some(&Object::Reference(pdfrs::ObjId::new(7, 0)))
+    );
+    // The page keeps its own resources.
+    assert!(resources.get("Font").is_some());
+}
+
+#[test]
+fn appearance_placement() {
+    // A box rotated by its /Matrix (90°): 20 x 10 becomes 10 x 20, which
+    // is the rectangle's size; no scaling.
+    let rotated = (
+        "/Type /XObject /Subtype /Form /BBox [0 0 20 10] /Matrix [0 1 -1 0 10 0]",
+        &b""[..],
+    );
+    // Without /Subtype: copied as a form XObject.
+    let bare = ("/BBox [5 5 15 25]", &b""[..]);
+    let pdf = widget_document(
+        &[rotated, bare],
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (r) /Rect [100 100 110 120] /AP << /N 6 0 R >> >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /Rect [200 200 220 240] /AP << /N 7 0 R >> >>",
+        ],
+    );
+    let out = flatten(&pdf, &["r", "b"]).unwrap();
+    let page = content(&out, 0);
+    assert!(page.contains("q 1 0 0 1 100 100 cm /PdfrsFm1 Do Q\n"), "{page}");
+    // 10 x 20 box at (5, 5) to a 20 x 40 rectangle at (200, 200).
+    assert!(page.contains("q 2 0 0 2 190 190 cm /PdfrsFm2 Do Q\n"), "{page}");
+    let doc = Document::parse(&out).unwrap();
+    let resources = doc.page(0).unwrap().resources().unwrap().clone();
+    let xobjects = doc.resolve_dict(resources.get("XObject").unwrap()).unwrap();
+    assert_eq!(
+        xobjects.get("PdfrsFm1"),
+        Some(&Object::Reference(pdfrs::ObjId::new(6, 0)))
+    );
+    let copy = doc.deref(xobjects.get("PdfrsFm2").unwrap()).unwrap();
+    assert_eq!(copy.as_stream().unwrap().dict.get_name("Subtype"), Some(&b"Form"[..]));
+}
+
+#[test]
+fn inherited_resources_and_contents_arrays() {
+    // Resources on the page tree node, contents as an array.
+    let mut b = text_document(&["BT /F1 12 Tf 72 740 Td (One) Tj ET"]);
+    let second = b.add_stream("", b"BT /F1 12 Tf 72 700 Td (Two) Tj ET");
+    let ap = b.add_stream("/Subtype /Form /BBox [0 0 10 10]", b"0 0 10 10 re f");
+    let w = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (w) /Rect [0 0 10 10] /AP << /N {ap} 0 R >> >>"
+    ));
+    b.set(
+        5,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents [4 0 R {second} 0 R] /Annots [{w} 0 R] >>"
+        ),
+    );
+    b.set(
+        2,
+        "<< /Type /Pages /Kids [5 0 R] /Count 1 /Resources << /Font << /F1 3 0 R >> >> >>",
+    );
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{w} 0 R] >> >>"),
+    );
+    let pdf = b.build();
+    let out = flatten(&pdf, &["w"]).unwrap();
+    let text = page_text(&out, 0);
+    assert!(text.contains("One") && text.contains("Two"), "{text}");
+    let doc = Document::parse(&out).unwrap();
+    let page = doc.page(0).unwrap();
+    let resources = doc.resolve_dict(page.dict().get("Resources").unwrap()).unwrap();
+    assert!(resources.get("Font").is_some() && resources.get("XObject").is_some());
+    let Some(Object::Array(parts)) = page.dict().get("Contents") else {
+        panic!("no contents array")
+    };
+    assert_eq!(parts.len(), 4, "q, the two original streams, the appearances");
+}
+
+#[test]
+fn removing_fields() {
+    let pdf = sample_form_with(false, false);
+    let doc = Document::parse(&pdf).unwrap();
+    let out = form::remove(&doc, &["Name", "agree"], &opts()).unwrap();
+    assert!(out.starts_with(&pdf));
+    let left = names(&out);
+    assert!(!left.contains(&"Name".to_owned()) && !left.contains(&"agree".to_owned()));
+    assert_eq!(left.len(), names(&pdf).len() - 2);
+    assert_eq!(annots(&out, 0), annots(&pdf, 0) - 1);
+    assert_eq!(annots(&out, 1), annots(&pdf, 1) - 1);
+    // Nothing is drawn: the page content and the text are unchanged.
+    assert_eq!(content(&out, 0), content(&pdf, 0));
+    assert_eq!(extract(&out), extract(&pdf));
+    // An unsigned signature field can be removed.
+    let out = form::remove(&doc, &["sig"], &opts()).unwrap();
+    assert!(!names(&out).contains(&"sig".to_owned()));
+    let appended = form::remove_appended(&doc, &["sig"], &opts()).unwrap();
+    assert_eq!([&pdf[..], &appended[..]].concat(), out);
+}
+
+#[test]
+fn refusals() {
+    let pdf = sample_form_with(false, false);
+    assert_eq!(reason(flatten(&pdf, &["nope"])), "no field with this name");
+    assert_eq!(reason(flatten(&pdf, &["Nam"])), "no field with this name");
+
+    // A signed signature field.
+    let signed = {
+        let doc = Document::parse(&pdf).unwrap();
+        let options = SignOptions::default()
+            .with_create_field(false)
+            .with_field_name("sig")
+            .with_reserved_size(16);
+        pdfrs::sign::prepare(&doc, &options).unwrap().embed(&[1]).unwrap()
+    };
+    assert_eq!(
+        reason(flatten(&signed, &["sig"])),
+        "a signed signature field cannot be flattened or removed"
+    );
+    assert_eq!(
+        reason(form::remove(&Document::parse(&signed).unwrap(), &["sig"], &opts())),
+        "a signed signature field cannot be flattened or removed"
+    );
+    // Approval signatures allow it; the signed field is kept.
+    let out = form::flatten_all_except(&Document::parse(&signed).unwrap(), &[], &opts()).unwrap();
+    assert_eq!(names(&out), ["sig"]);
+
+    // Certified documents, whatever the permissions.
+    for p in [
+        DocMdpPermissions::FillFormsAndSign,
+        DocMdpPermissions::FillFormsSignAndAnnotate,
+    ] {
+        let doc = Document::parse(&pdf).unwrap();
+        let options = SignOptions::default().with_certification(p).with_reserved_size(16);
+        let certified = pdfrs::sign::prepare(&doc, &options).unwrap().embed(&[1]).unwrap();
+        assert!(matches!(flatten(&certified, &["Name"]), Err(Error::NotPermitted(_))));
+        let doc = Document::parse(&certified).unwrap();
+        assert!(matches!(
+            form::remove(&doc, &["Name"], &opts()),
+            Err(Error::NotPermitted(_))
+        ));
+    }
+
+    // Fields locked by a signature (FieldMDP).
+    let mut b = text_document(&[""]);
+    let name = b.add("<< /FT /Tx /T (Name) /Rect [0 0 9 9] >>");
+    let free = b.add("<< /FT /Tx /T (free) /Rect [0 0 9 9] >>");
+    let sig = b.add(
+        "<< /Type /Sig /Reference [<< /Type /SigRef /TransformMethod /FieldMDP \
+         /TransformParams << /Type /TransformParams /Action /Include /Fields [(Name)] /V /1.2 >> >>] >>",
+    );
+    let lock = b.add(&format!("<< /FT /Sig /T (lock) /V {sig} 0 R /Rect [0 0 0 0] >>"));
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{name} 0 R {free} 0 R {lock} 0 R] >> >>"),
+    );
+    let locked = b.build();
+    assert!(matches!(flatten(&locked, &["Name"]), Err(Error::NotPermitted(_))));
+    // Kept by flatten_all_except.
+    let out = form::flatten_all_except(&Document::parse(&locked).unwrap(), &[], &opts()).unwrap();
+    assert_eq!(names(&out), ["Name", "lock"]);
+
+    // Repaired documents.
+    let mut damaged = pdf.clone();
+    let at = rfind_bytes(&damaged, b"startxref").unwrap();
+    damaged.truncate(at);
+    let doc = Document::parse(&damaged).unwrap();
+    assert!(doc.is_repaired());
+    assert!(matches!(
+        form::flatten(&doc, &["Name"], &opts()),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn xfa_forms() {
+    let mut b = text_document(&[""]);
+    let xfa = b.add_stream("", b"<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"/>");
+    let name = b.add("<< /FT /Tx /T (Name) /V (x) /Rect [100 700 300 720] /DA (/Helv 0 Tf 0 g) >>");
+    let acroform = b.add(&format!("<< /Fields [{name} 0 R] /XFA [(xdp:xdp) {xfa} 0 R] >>"));
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm {acroform} 0 R >>"),
+    );
+    let pdf = b.build();
+    let doc = Document::parse(&pdf).unwrap();
+    assert!(matches!(
+        form::flatten(&doc, &["Name"], &opts()),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        form::remove(&doc, &["Name"], &opts()),
+        Err(Error::Unsupported(_))
+    ));
+    let out = form::remove(&doc, &["Name"], &opts().with_remove_xfa(true)).unwrap();
+    let reread = Document::parse(&out).unwrap();
+    let form = reread
+        .resolve_dict(reread.catalog().unwrap().get("AcroForm").unwrap())
+        .unwrap();
+    assert!(form.get("XFA").is_none());
+    assert_eq!(form.get("Fields"), Some(&Object::Array(Vec::new())));
+}
+
+#[test]
+fn need_appearances_regenerates() {
+    // The stored appearance is stale ("old"); /NeedAppearances asks for new
+    // ones, so the value is drawn instead.
+    let mut b = text_document(&[""]);
+    let ap = b.add_stream(
+        "/Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 3 0 R >> >>",
+        b"BT /F1 10 Tf 2 5 Td (old) Tj ET",
+    );
+    let w = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (t) /V (new) /DA (/Helv 10 Tf 0 g) /Rect [100 700 300 720] \
+         /AP << /N {ap} 0 R >> >>"
+    ));
+    b.set(
+        5,
+        &format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [{w} 0 R] >>"),
+    );
+    let catalog = |need: bool| {
+        format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{w} 0 R] /NeedAppearances {need} >> >>")
+    };
+    b.set(1, &catalog(false));
+    let stored = b.build();
+    b.set(1, &catalog(true));
+    let stale = b.build();
+    assert_eq!(page_text(&flatten(&stored, &["t"]).unwrap(), 0).trim(), "old");
+    assert_eq!(page_text(&flatten(&stale, &["t"]).unwrap(), 0).trim(), "new");
+}
+
+#[test]
+fn corpus_documents_can_be_flattened() {
+    // Every corpus document (private ones included): flatten the whole form,
+    // and separately remove every field. Both keep the original bytes and
+    // parse without repair; removing leaves the extracted text as it was,
+    // flattening only adds to it. Field names and text are never printed.
+    // With PDFRS_FLATTEN_OUT=<dir>, writes `<n>.pdf` and `<n>.flat.pdf` for
+    // an external comparison (rendered pages should look the same).
+    let out_dir = std::env::var_os("PDFRS_FLATTEN_OUT").map(std::path::PathBuf::from);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let mut pdfs = [dir.clone(), dir.join("private")]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "pdf"))
+        .collect::<Vec<_>>();
+    pdfs.sort();
+    let (mut flattened, mut removed, mut refused) = (0, 0, 0);
+    for (n, path) in pdfs.iter().enumerate() {
+        let data = std::fs::read(path).unwrap();
+        let doc = Document::parse(&data).unwrap();
+        let fields = doc.form_fields().unwrap();
+        if fields.is_empty() {
+            continue;
+        }
+        let pages = doc.page_count().unwrap();
+        let before: Vec<usize> = (0..pages).map(|i| page_text(&data, i).chars().count()).collect();
+        match form::flatten_all_except(&doc, &[], &opts()) {
+            Ok(out) => {
+                assert!(out.starts_with(&data), "document {n}");
+                if let Some(dir) = &out_dir {
+                    std::fs::create_dir_all(dir).unwrap();
+                    std::fs::write(dir.join(format!("{n}.pdf")), &data).unwrap();
+                    std::fs::write(dir.join(format!("{n}.flat.pdf")), &out).unwrap();
+                }
+                let reread = Document::parse(&out).unwrap();
+                assert!(!reread.is_repaired(), "document {n}");
+                assert_eq!(reread.page_count().unwrap(), pages, "document {n}");
+                for (i, &chars) in before.iter().enumerate() {
+                    assert!(page_text(&out, i).chars().count() >= chars, "document {n}, page {i}");
+                }
+                // What is left: signature fields and locked fields only.
+                for field in reread.form_fields().unwrap() {
+                    assert!(
+                        field.field_type == form::FieldType::Signature,
+                        "document {n}: a {:?} field is left",
+                        field.field_type
+                    );
+                }
+                flattened += 1;
+            }
+            Err(Error::NotPermitted(_)) => refused += 1,
+            Err(Error::FormField { reason, .. }) => {
+                eprintln!("document {n}: flattening refused: {reason}");
+                refused += 1;
+            }
+            // The character is not printed: it comes from the document.
+            Err(Error::MissingGlyph(_)) => {
+                eprintln!("document {n}: flattening refused: a field font lacks a glyph");
+                refused += 1;
+            }
+            Err(e) => panic!("document {n}: {e}"),
+        }
+        let mut seen = std::collections::HashSet::new();
+        let names: Vec<&str> = fields
+            .iter()
+            .filter(|f| f.field_type != form::FieldType::Signature)
+            .map(|f| f.name.as_str())
+            .filter(|name| seen.insert(*name))
+            .collect();
+        match form::remove(&doc, &names, &opts()) {
+            Ok(out) => {
+                assert!(out.starts_with(&data), "document {n}");
+                let reread = Document::parse(&out).unwrap();
+                assert!(!reread.is_repaired(), "document {n}");
+                assert_eq!(
+                    reread.extract_text().unwrap(),
+                    doc.extract_text().unwrap(),
+                    "document {n}"
+                );
+                removed += 1;
+            }
+            Err(Error::NotPermitted(_)) => {}
+            Err(Error::FormField { reason, .. }) => panic!("document {n}: remove: {reason}"),
+            Err(e) => panic!("document {n}: remove: {e}"),
+        }
+    }
+    eprintln!("flattened {flattened} corpus documents, removed every field of {removed}; {refused} refused");
+}
+
+/// With `PDFRS_FLATTEN_OUT=<dir>`, writes synthetic samples for external
+/// checks next to the corpus ones: `900.pdf` (every field type of
+/// `sample_form` filled, generated appearances) and `901.pdf` (a widget
+/// rotated by `/MK /R` on a page with `/Rotate 90`), each with its
+/// flattened `.flat.pdf`.
+#[test]
+fn write_samples() {
+    let Some(dir) = std::env::var_os("PDFRS_FLATTEN_OUT").map(std::path::PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = |s: &str| FieldValue::Text(s.to_owned());
+    let choices = |c: &[&str]| FieldValue::Choices(c.iter().map(|s| (*s).to_owned()).collect());
+    let values = [
+        ("Name", text("Grace Hopper")),
+        ("address.street", text("1 Main St")),
+        ("address.city", text("Zurich")),
+        ("agree", FieldValue::State("Yes".into())),
+        ("color", FieldValue::State("Red".into())),
+        ("country", choices(&["FR"])),
+        ("langs", choices(&["it", "de"])),
+    ];
+    let mut b = text_document(&["BT /F1 12 Tf 72 740 Td (Rotated page) Tj ET"]);
+    let w = b.add(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (r) /Rect [100 300 130 500] /DA (/Helv 12 Tf 0 0 1 rg) \
+         /MK << /R 90 /BG [0.9 0.9 0.6] /BC [0 0 0] >> /F 4 >>",
+    );
+    b.set(
+        5,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 90 /Resources << /Font << /F1 3 0 R >> >> \
+             /Contents 4 0 R /Annots [{w} 0 R] >>"
+        ),
+    );
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{w} 0 R] >> >>"),
+    );
+    let rotated = b.build();
+    for (n, pdf, values) in [
+        (900, sample_form_with(false, false), &values[..]),
+        (901, rotated, &[("r", text("Rotated field"))][..]),
+    ] {
+        let filled = form::fill(&Document::parse(&pdf).unwrap(), values, &FillOptions::default()).unwrap();
+        let doc = Document::parse(&filled).unwrap();
+        let flat = form::flatten_all_except(&doc, &[], &opts()).unwrap();
+        std::fs::write(dir.join(format!("{n}.pdf")), &filled).unwrap();
+        std::fs::write(dir.join(format!("{n}.flat.pdf")), &flat).unwrap();
+    }
+}

@@ -55,10 +55,17 @@ fn exercise(data: &[u8]) {
             // Generated appearances read /DA, /DR, /Rect, /MK and /BS from
             // the damaged document; a reset touches every field.
             let generate = FillOptions::default().with_remove_xfa(true);
+            let flatten = pdfrs::form::FlattenOptions::default().with_remove_xfa(true);
             let results = [
                 pdfrs::form::fill(&doc, &[("Name", FieldValue::Text("x".into()))], &generate),
                 pdfrs::form::reset(&doc, None, &generate),
                 pdfrs::form::reset(&doc, None, &options),
+                // Flattening reads appearance streams, /BBox, /Matrix,
+                // /Annots, /Contents and the resources; removing walks the
+                // field tree.
+                pdfrs::form::flatten_all_except(&doc, &[], &flatten),
+                pdfrs::form::flatten(&doc, &["address"], &flatten),
+                pdfrs::form::remove(&doc, &["Name", "address.city"], &flatten),
             ];
             for result in results.into_iter().flatten() {
                 let reread = Document::parse(&result).expect("filled output parses");

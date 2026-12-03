@@ -1,5 +1,7 @@
 //! Interactive forms (AcroForm): reading fields ([`Document::form_fields`]),
-//! filling them ([`fill`]) and resetting them to their defaults ([`reset`]).
+//! filling them ([`fill`]), resetting them to their defaults ([`reset`]),
+//! flattening them into the page content ([`flatten`],
+//! [`flatten_all_except`]) and removing them ([`remove`]).
 //!
 //! A separate strategy, like text extraction and signing: parsing a
 //! [`Document`] never reads the form, and the functions here read only the
@@ -13,10 +15,14 @@
 
 mod appearance;
 mod fill;
+mod flatten;
 mod read;
 
 pub use crate::appearance::truetype::TrueTypeFont;
 pub use fill::{AppearanceMode, FillOptions, fill, fill_appended, reset, reset_appended};
+pub use flatten::{
+    FlattenOptions, flatten, flatten_all_except, flatten_all_except_appended, flatten_appended, remove, remove_appended,
+};
 
 use crate::document::Document;
 use crate::error::Result;

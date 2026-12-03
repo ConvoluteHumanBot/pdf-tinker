@@ -511,6 +511,36 @@ pub(super) fn generate<'a>(
     caller_font: Option<&TrueTypeFont>,
     pdfa: bool,
 ) -> Result<()> {
+    for (job, streams) in generate_streams(doc, update, acroform, jobs, caller_font, pdfa)? {
+        let mut dict = job.dict;
+        super::fill::update_widgets(doc, update, job.field, &mut dict, |i, widget| {
+            let Some(Some((id, _))) = streams.get(i) else {
+                return false;
+            };
+            let mut ap = Dict::new();
+            ap.insert(key("N"), Object::Reference(*id));
+            widget.insert(key("AP"), Object::Dictionary(ap));
+            true
+        });
+        update.set(job.id, Object::Dictionary(dict));
+    }
+    Ok(())
+}
+
+/// A generated appearance stream: its object and its dictionary.
+pub(super) type Generated<'a> = (ObjId, Dict<'a>);
+
+/// Writes the appearance stream of every widget of each job's field, and
+/// returns them per job, in the order of [`read::widgets`] (`None` for a
+/// widget without a usable `/Rect`). The widgets are not changed.
+pub(super) fn generate_streams<'f, 'a>(
+    doc: &Document<'a>,
+    update: &mut IncrementalUpdate<'_, 'a>,
+    acroform: Option<&Dict<'a>>,
+    jobs: Vec<Job<'f, 'a>>,
+    caller_font: Option<&TrueTypeFont>,
+    pdfa: bool,
+) -> Result<Vec<(Job<'f, 'a>, Vec<Option<Generated<'a>>>)>> {
     let dr_fonts = acroform
         .and_then(|a| a.get("DR"))
         .and_then(|d| doc.resolve_dict(d).ok())
@@ -543,6 +573,11 @@ pub(super) fn generate<'a>(
             .is_some_and(|f| !matches!(f, FieldFont::WinAnsi { embedded: true, .. }));
         let font = match (own, caller_font) {
             (Some(font), _) if !(embedded_only && not_embedded) => font,
+            // No text: no font is needed (none is written; Helvetica's
+            // metrics only feed the layout).
+            _ if text.is_empty() => {
+                standard_font(b"Helvetica", b"Helv").ok_or(Error::InvalidInput("no font metrics"))?
+            }
             (_, Some(_)) => {
                 caller_text.push_str(&text);
                 FieldFont::Embedded
@@ -570,29 +605,27 @@ pub(super) fn generate<'a>(
         _ => None,
     };
 
+    let mut out = Vec::with_capacity(planned.len());
     for (job, da, font, q) in planned {
         let widgets = read::widgets(doc, job.field);
-        let mut streams: Vec<Option<ObjId>> = Vec::with_capacity(widgets.len());
+        let mut streams = Vec::with_capacity(widgets.len());
         for (_, widget) in &widgets {
             let stream = match look(doc, widget) {
-                Some(look) => Some(update.add(stream(doc, &job, &da, &font, embedded.as_ref(), &look, q)?)),
+                Some(look) => {
+                    let stream = stream(doc, &job, &da, &font, embedded.as_ref(), &look, q)?;
+                    let dict = match &stream {
+                        Object::Stream(s) => s.dict.clone(),
+                        _ => Dict::new(),
+                    };
+                    Some((update.add(stream), dict))
+                }
                 None => None,
             };
             streams.push(stream);
         }
-        let mut dict = job.dict;
-        super::fill::update_widgets(doc, update, job.field, &mut dict, |i, widget| {
-            let Some(Some(id)) = streams.get(i) else {
-                return false;
-            };
-            let mut ap = Dict::new();
-            ap.insert(key("N"), Object::Reference(*id));
-            widget.insert(key("AP"), Object::Dictionary(ap));
-            true
-        });
-        update.set(job.id, Object::Dictionary(dict));
+        out.push((job, streams));
     }
-    Ok(())
+    Ok(out)
 }
 
 /// The text the field shows, with password characters masked.
@@ -733,7 +766,8 @@ fn stream<'a>(
     };
     let two_byte = matches!(font, FieldFont::Embedded);
     let mut bytes = content.into_bytes();
-    if placed.runs.iter().any(|(_, _, line)| !line.is_empty()) {
+    let drawn_text = placed.runs.iter().any(|(_, _, line)| !line.is_empty());
+    if drawn_text {
         bytes.extend_from_slice(b"BT\n");
         write_object(&mut bytes, &Object::Name(crate::object::Name::new(font_name.clone())));
         bytes.extend_from_slice(format!(" {} Tf\n{}\n", num(placed.size), da.color).as_bytes());
@@ -753,10 +787,12 @@ fn stream<'a>(
     }
     bytes.extend_from_slice(b"Q\nEMC\n");
 
-    let mut fonts = Dict::new();
-    fonts.insert(crate::object::Name::new(font_name), resource);
     let mut resources = Dict::new();
-    resources.insert(key("Font"), Object::Dictionary(fonts));
+    if drawn_text {
+        let mut fonts = Dict::new();
+        fonts.insert(crate::object::Name::new(font_name), resource);
+        resources.insert(key("Font"), Object::Dictionary(fonts));
+    }
     let mut dict = Dict::new();
     dict.insert(key("Type"), name("XObject"));
     dict.insert(key("Subtype"), name("Form"));
