@@ -423,6 +423,13 @@ pub fn document_with_empty_signature_fields_and(
 /// stream, fields of unknown or missing type, and a field listing itself as
 /// a kid. `tests/forms.rs` documents the expected reading.
 pub fn sample_form(compressed: bool) -> Vec<u8> {
+    sample_form_with(compressed, true)
+}
+
+/// [`sample_form`], optionally without its pathological fields (`bogus`,
+/// `untyped` and the self-referencing `loop`), which some external tools
+/// (pyHanko) refuse to read.
+pub fn sample_form_with(compressed: bool, pathological: bool) -> Vec<u8> {
     let mut b = text_document(&[
         "BT /F1 12 Tf 72 740 Td (Application form) Tj ET",
         "BT /F1 12 Tf 72 740 Td (Page two) Tj ET",
@@ -490,10 +497,11 @@ pub fn sample_form(compressed: bool) -> Vec<u8> {
     b.set(looped, &format!("<< /FT /Tx /T (loop) /Kids [{looped} 0 R] >>"));
 
     let on_page1 = [name, street, city, red, blue, country, langs, submit, sig].map(|n| format!("{n} 0 R"));
-    let fields = [
-        address, name, agree, color, country, langs, submit, sig, notes, bogus, untyped, looped,
-    ]
-    .map(|n| format!("{n} 0 R"));
+    let mut fields = vec![address, name, agree, color, country, langs, submit, sig, notes];
+    if pathological {
+        fields.extend([bogus, untyped, looped]);
+    }
+    let fields: Vec<String> = fields.iter().map(|n| format!("{n} 0 R")).collect();
     let page = |content: u32, annots: &str| {
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> \

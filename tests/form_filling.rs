@@ -281,6 +281,66 @@ fn read_only_fields_need_the_option() {
     assert_eq!(field(&out, "own").value, FieldValue::Text("A".into()));
     assert_eq!(field(&out, "parent.kid").value, FieldValue::Text("B".into()));
 }
+/// A form declaring PDF/A-2b in its XMP metadata (only the declaration:
+/// enough for pdfrs to apply PDF/A's rules).
+fn pdfa_declared_form() -> Vec<u8> {
+    let mut b = text_document(&[""]);
+    let xmp = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+               <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+               <rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\
+               <pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance>\
+               </rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+    let metadata = b.add_stream("/Type /Metadata /Subtype /XML", xmp.as_bytes());
+    let name = b.add("<< /FT /Tx /T (name) /F 4 /Rect [100 700 300 720] /DA (/Helv 0 Tf 0 g) >>");
+    let agree = b.add_stream("/Type /XObject /Subtype /Form /BBox [0 0 12 12]", b"");
+    let check = b.add(&format!(
+        "<< /FT /Btn /T (agree) /F 4 /AS /Off /Rect [100 650 112 662] /AP << /N << /Yes {agree} 0 R /Off {agree} 0 R >> >> >>"
+    ));
+    b.set(
+        1,
+        &format!(
+            "<< /Type /Catalog /Pages 2 0 R /Metadata {metadata} 0 R \
+             /AcroForm << /Fields [{name} 0 R {check} 0 R] /DA (/Helv 0 Tf 0 g) >> >>"
+        ),
+    );
+    b.build()
+}
+
+#[test]
+fn pdfa_documents_need_embedded_fonts() {
+    let pdf = pdfa_declared_form();
+    // Standard Helvetica is not embedded: refused, not written.
+    assert_eq!(
+        reason(fill(&pdf, &[("name", text("AB"))], &FillOptions::default())),
+        "PDF/A needs embedded fonts and the field's font is not: set FillOptions::font"
+    );
+    // With a caller font: embedded.
+    let font = form::TrueTypeFont::from_bytes(test_font(0)).unwrap();
+    let options = FillOptions::default().with_font(font);
+    let out = fill(&pdf, &[("name", text("AB"))], &options).unwrap();
+    let (content, _) = appearance_of(&out, b"name");
+    assert!(content.contains("/PdfrsF0 "), "{content}");
+    // /NeedAppearances is forbidden by PDF/A.
+    let refused = fill(&pdf, &[("name", text("AB"))], &viewer());
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+    // Check boxes draw no text: no font needed, in either mode.
+    for options in [FillOptions::default(), viewer()] {
+        assert!(fill(&pdf, &[("agree", state("Yes"))], &options).is_ok());
+    }
+    // The same form without the declaration keeps standard Helvetica.
+    let not_pdfa = {
+        let mut b = text_document(&[""]);
+        let name = b.add("<< /FT /Tx /T (name) /Rect [100 700 300 720] /DA (/Helv 0 Tf 0 g) >>");
+        b.set(
+            1,
+            &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{name} 0 R] >> >>"),
+        );
+        b.build()
+    };
+    let out = fill(&not_pdfa, &[("name", text("AB"))], &FillOptions::default()).unwrap();
+    let (content, _) = appearance_of(&out, b"name");
+    assert!(content.contains("/Helv "), "{content}");
+}
 #[test]
 fn caller_font_for_text_the_field_font_cannot_draw() {
     let pdf = sample_form(false);
@@ -296,19 +356,42 @@ fn caller_font_for_text_the_field_font_cannot_draw() {
         &[
             ("Name", text("AB Ω")),
             ("notes", text("Ä")),
-            ("address.city", text("Torino")),
+            ("address.city", text("BA")),
         ],
         &options,
     )
     .unwrap();
-    // Embedded once (one font program) for both fields that need it; the
-    // field that Helvetica can draw keeps Helvetica.
+    // Embedded once (one font program) for every field. With a caller font,
+    // nothing is drawn with a font that is not embedded (PDF/A): the
+    // standard Helvetica of /DA is not used even for text it could draw.
     let appended = &out[pdf.len()..];
     assert_eq!(appended.windows(10).filter(|w| w == b"/FontFile2").count(), 1);
     let (name, _) = appearance_of(&out, b"Name");
     assert!(name.contains("/PdfrsF0 ") && name.contains("<"), "{name}");
     let (city, _) = appearance_of(&out, b"city");
-    assert!(city.contains("/Helv ") && city.contains("(Torino) Tj"), "{city}");
+    assert!(city.contains("/PdfrsF0 ") && !city.contains("/Helv"), "{city}");
+    // An embedded /DR font that can draw the text is still the field's own.
+    let mut b = text_document(&[""]);
+    let program = b.add_stream("/Length1 4", b"\0\x01\0\0");
+    let descriptor = b.add(&format!(
+        "<< /Type /FontDescriptor /FontName /Embedded /Flags 32 /Ascent 700 /Descent -200 /FontFile2 {program} 0 R >>"
+    ));
+    let dr_font = b.add(&format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /Embedded /Encoding /WinAnsiEncoding /FirstChar 65 \
+         /Widths [500 500] /FontDescriptor {descriptor} 0 R >>"
+    ));
+    let own = b.add("<< /FT /Tx /T (own) /Rect [0 0 100 20] /DA (/Emb 0 Tf 0 g) >>");
+    b.set(
+        1,
+        &format!(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{own} 0 R] /DR << /Font << /Emb {dr_font} 0 R >> >> >> >>"
+        ),
+    );
+    let pdf_dr = b.build();
+    let out = fill(&pdf_dr, &[("own", text("AB"))], &options).unwrap();
+    let (own, _) = appearance_of(&out, b"own");
+    assert!(own.contains("/Emb ") && own.contains("(AB) Tj"), "{own}");
+    assert!(!out[pdf_dr.len()..].windows(10).any(|w| w == b"/FontFile2"));
     // A character the caller's font lacks either.
     let missing = fill(&pdf, &[("Name", text("Ωx€"))], &options.clone().with_font(font));
     assert!(matches!(missing, Err(Error::MissingGlyph(_))), "{missing:?}");
@@ -472,19 +555,187 @@ fn refusals() {
     // Errors name the field.
     let err = fill(&pdf, &[("nope", text("x"))], &viewer()).unwrap_err();
     assert_eq!(err.to_string(), "form field \"nope\": no field with this name");
+    // XFA forms: see `xfa_forms`.
+}
 
-    // XFA forms.
+/// A hybrid form: AcroForm fields plus an XFA form. `catalog_extra` goes
+/// in the catalog (e.g. `/NeedsRendering true` for a dynamic form).
+fn xfa_form(catalog_extra: &str) -> Vec<u8> {
     let mut b = text_document(&[""]);
-    let name = b.add("<< /FT /Tx /T (Name) /Rect [0 0 9 9] >>");
+    let xfa = b.add_stream("", b"<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"/>");
+    let name = b.add("<< /FT /Tx /T (Name) /Rect [100 700 300 720] /DA (/Helv 0 Tf 0 g) >>");
+    let acroform = b.add(&format!("<< /Fields [{name} 0 R] /XFA [(xdp:xdp) {xfa} 0 R] >>"));
     b.set(
         1,
-        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{name} 0 R] /XFA [(template) 9 0 R] >> >>"),
+        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm {acroform} 0 R {catalog_extra} >>"),
+    );
+    b.build()
+}
+
+fn acroform_of(pdf: &[u8]) -> pdfrs::Dict<'static> {
+    let doc = Document::parse(pdf).unwrap();
+    let catalog = doc.catalog().unwrap();
+    doc.resolve_dict(catalog.get("AcroForm").unwrap()).unwrap().into_owned()
+}
+
+#[test]
+fn xfa_forms() {
+    let pdf = xfa_form("");
+    let values = [("Name", text("Ada"))];
+    // Refused by default, in both appearance modes.
+    for options in [FillOptions::default(), viewer()] {
+        assert!(matches!(fill(&pdf, &values, &options), Err(Error::Unsupported(_))));
+    }
+    // With the option the XFA form goes: the AcroForm is rewritten without
+    // /XFA (once, also when /NeedAppearances is set); the catalog is not.
+    for options in [FillOptions::default(), viewer()] {
+        let need_appearances = options.appearances == AppearanceMode::NeedAppearances;
+        let out = fill(&pdf, &values, &options.with_remove_xfa(true)).unwrap();
+        let acroform = acroform_of(&out);
+        assert!(acroform.get("XFA").is_none() && acroform.get("Fields").is_some());
+        let need = acroform.get("NeedAppearances").and_then(pdfrs::Object::as_bool);
+        assert_eq!(need, need_appearances.then_some(true));
+        assert_eq!(field(&out, "Name").value, text("Ada"));
+        let mut objects = revision_objects(&pdf, &out);
+        assert!(!objects.contains(&1), "{objects:?}");
+        let count = objects.len();
+        objects.dedup();
+        assert_eq!(objects.len(), count, "each object written once");
+    }
+    // Dynamic XFA forms are always refused.
+    let dynamic = xfa_form("/NeedsRendering true");
+    let removing = FillOptions::default().with_remove_xfa(true);
+    assert!(matches!(fill(&dynamic, &values, &removing), Err(Error::Unsupported(_))));
+    // Removing the XFA form is not a change a certification allows.
+    let certified = sign(
+        &pdf,
+        SignOptions::default().with_certification(DocMdpPermissions::FillFormsAndSign),
     );
     assert!(matches!(
-        fill(&b.build(), &[("Name", text("x"))], &viewer()),
-        Err(Error::Unsupported(_))
+        fill(&certified, &values, &removing),
+        Err(Error::NotPermitted(_))
     ));
+    // An approval signature does not forbid it.
+    let approved = sign(&pdf, SignOptions::default());
+    assert!(fill(&approved, &values, &removing).is_ok());
 }
+
+/// Values compared in a normal form: an empty text, no choices and `Off`
+/// are all "no value".
+fn normal(value: &FieldValue) -> FieldValue {
+    match value {
+        FieldValue::Text(t) if t.is_empty() => FieldValue::None,
+        FieldValue::Choices(c) if c.is_empty() => FieldValue::None,
+        FieldValue::State(s) if s == "Off" => FieldValue::None,
+        v => v.clone(),
+    }
+}
+
+#[test]
+fn reset_to_defaults() {
+    let pdf = sample_form(false);
+    let options = FillOptions::default();
+    // Every field that can be filled gets its /DV, or no value (country has
+    // /DV (FR); color is a NoToggleToOff radio without /DV: off, as in a
+    // viewer). Push buttons and signature fields are left alone.
+    let original = Document::parse(&pdf).unwrap();
+    let before = original.form_fields().unwrap();
+    let out = form::reset(&original, None, &options).unwrap();
+    let doc = Document::parse(&out).unwrap();
+    for (f, old) in doc.form_fields().unwrap().iter().zip(&before) {
+        match f.field_type {
+            form::FieldType::PushButton | form::FieldType::Signature => assert_eq!(f, old),
+            _ => assert_eq!(normal(&f.value), normal(&f.default_value), "{}", f.name),
+        }
+    }
+    let objects = revision_objects(&pdf, &out);
+    assert!(!objects.contains(&id_with_t(&pdf, b"submit")) && !objects.contains(&id_with_t(&pdf, b"sig")));
+    assert_eq!(field(&out, "country").value, choices(&["FR"]));
+    assert_eq!(field(&out, "color").value, state("Off"));
+    assert!(
+        field(&out, "color")
+            .widgets
+            .iter()
+            .all(|w| w.state.as_deref() == Some("Off"))
+    );
+    assert_eq!(extract(&out), extract(&pdf));
+    // Nothing left to reset: the document comes back unchanged.
+    assert_eq!(form::reset(&doc, None, &options).unwrap(), out);
+    assert!(form::reset_appended(&doc, None, &options).unwrap().is_empty());
+
+    // Named fields only; the others keep their values.
+    let filled = fill(
+        &pdf,
+        &[("Name", text("Grace")), ("country", choices(&["IT"]))],
+        &options,
+    )
+    .unwrap();
+    let doc = Document::parse(&filled).unwrap();
+    let out = form::reset(&doc, Some(&["country"]), &options).unwrap();
+    assert_eq!(field(&out, "country").value, choices(&["FR"]));
+    assert_eq!(field(&out, "Name").value, text("Grace"));
+    assert_eq!(revision_objects(&filled, &out).len(), 2, "the field and its appearance");
+    let appended = form::reset_appended(&doc, Some(&["country"]), &options).unwrap();
+    assert_eq!([&filled[..], &appended[..]].concat(), out);
+    // Named fields are checked like fill.
+    for (name, expected) in [
+        ("nope", "no field with this name"),
+        ("submit", "push buttons have no value"),
+        ("sig", "signature fields are filled by signing"),
+    ] {
+        assert_eq!(reason(form::reset(&doc, Some(&[name]), &options)), expected);
+    }
+    // fill itself still refuses to turn a NoToggleToOff radio off.
+    assert!(fill(&pdf, &[("color", FieldValue::None)], &options).is_err());
+}
+
+#[test]
+fn reset_skips_read_only_and_locked_fields() {
+    let mut b = text_document(&[""]);
+    let ro = b.add("<< /FT /Tx /T (ro) /Ff 1 /V (kept) /Rect [0 0 100 20] /DA (/Helv 0 Tf 0 g) >>");
+    let rw = b.add("<< /FT /Tx /T (rw) /V (gone) /DV (back) /Rect [0 30 100 50] /DA (/Helv 0 Tf 0 g) >>");
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{ro} 0 R {rw} 0 R] >> >>"),
+    );
+    let pdf = b.build();
+    let doc = Document::parse(&pdf).unwrap();
+    let out = form::reset(&doc, None, &FillOptions::default()).unwrap();
+    assert_eq!(field(&out, "ro").value, text("kept"));
+    assert_eq!(field(&out, "rw").value, text("back"));
+    // Named: refused; with the option, reset.
+    assert_eq!(
+        reason(form::reset(&doc, Some(&["ro"]), &FillOptions::default())),
+        "the field is read-only: set FillOptions::fill_read_only to fill it"
+    );
+    let all = FillOptions::default().with_fill_read_only(true);
+    let out = form::reset(&doc, None, &all).unwrap();
+    assert_eq!(normal(&field(&out, "ro").value), FieldValue::None);
+
+    // Fields locked by a signature (FieldMDP) are left alone by a full reset.
+    let mut b = text_document(&[""]);
+    let locked = b.add("<< /FT /Tx /T (locked) /V (x) /Rect [0 0 100 20] /DA (/Helv 0 Tf 0 g) >>");
+    let free = b.add("<< /FT /Tx /T (free) /V (y) /Rect [0 30 100 50] /DA (/Helv 0 Tf 0 g) >>");
+    let sig_value = b.add(
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Contents <00> /ByteRange [0 1 2 3] \
+         /Reference [<< /Type /SigRef /TransformMethod /FieldMDP \
+         /TransformParams << /Type /TransformParams /Action /Include /Fields [(locked)] /V /1.2 >> >>] >>",
+    );
+    let signed = b.add(&format!(
+        "<< /FT /Sig /T (signed) /V {sig_value} 0 R /Rect [0 0 0 0] >>"
+    ));
+    b.set(
+        1,
+        &format!(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{locked} 0 R {free} 0 R {signed} 0 R] /SigFlags 3 >> >>"
+        ),
+    );
+    let pdf = b.build();
+    let out = form::reset(&Document::parse(&pdf).unwrap(), None, &FillOptions::default()).unwrap();
+    assert_eq!(field(&out, "locked").value, text("x"));
+    assert_eq!(normal(&field(&out, "free").value), FieldValue::None);
+}
+
 #[test]
 fn certified_documents() {
     let pdf = sample_form(false);
@@ -571,10 +822,31 @@ fn corpus_documents_can_be_filled() {
         .filter(|p| p.extension().is_some_and(|e| e == "pdf"))
         .collect::<Vec<_>>();
     pdfs.sort();
-    let (mut filled, mut too_small) = (0, 0);
+    let (mut filled, mut too_small, mut reset) = (0, 0, 0);
     for (n, path) in pdfs.iter().enumerate() {
         let data = std::fs::read(path).unwrap();
         let doc = Document::parse(&data).unwrap();
+        // A full reset: same invariants (values are never printed).
+        match form::reset(&doc, None, &FillOptions::default()) {
+            Ok(out) => {
+                assert!(out.starts_with(&data), "document {n}");
+                let reread = Document::parse(&out).unwrap();
+                assert!(!reread.is_repaired(), "document {n}");
+                assert_eq!(
+                    reread.extract_text().unwrap(),
+                    doc.extract_text().unwrap(),
+                    "document {n}"
+                );
+                reset += 1;
+            }
+            Err(Error::NotPermitted(_)) => {}
+            Err(Error::FormField {
+                reason: "the text does not fit in the field",
+                ..
+            }) => {}
+            Err(Error::FormField { reason, .. }) => panic!("document {n}: reset: {reason}"),
+            Err(e) => panic!("document {n}: reset: {e}"),
+        }
         let values: Vec<(String, FieldValue)> = doc
             .form_fields()
             .unwrap()
@@ -630,7 +902,9 @@ fn corpus_documents_can_be_filled() {
         );
         filled += values.len();
     }
-    eprintln!("filled {filled} corpus fields; {too_small} document(s) refused (a field too small for its font)");
+    eprintln!(
+        "filled {filled} corpus fields; {too_small} document(s) refused (a field too small for its font); {reset} documents reset"
+    );
 }
 
 /// With `PDFRS_FORMS_OUT=<dir>`, writes filled samples for external checks

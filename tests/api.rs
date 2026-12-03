@@ -367,6 +367,14 @@ fn form_filling_api() {
     let _: Option<form::TrueTypeFont> = options.font.clone();
     let _: bool = options.fill_read_only;
     let _ = FillOptions::default().with_fill_read_only(true);
+    let _: bool = options.remove_xfa;
+    let _ = FillOptions::default().with_remove_xfa(true);
+    let _ = |doc: &Document<'_>, names: Option<&[&str]>, o: &FillOptions| -> pdfrs::Result<Vec<u8>> {
+        form::reset(doc, names, o)
+    };
+    let _ = |doc: &Document<'_>, names: Option<&[&str]>, o: &FillOptions| -> pdfrs::Result<Vec<u8>> {
+        form::reset_appended(doc, names, o)
+    };
     let _ = |bytes: Vec<u8>| -> pdfrs::Result<FillOptions> {
         Ok(FillOptions::default().with_font(form::TrueTypeFont::from_bytes(bytes)?))
     };

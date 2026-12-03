@@ -1,5 +1,5 @@
-//! Interactive forms (AcroForm): reading fields ([`Document::form_fields`])
-//! and filling them ([`fill`]).
+//! Interactive forms (AcroForm): reading fields ([`Document::form_fields`]),
+//! filling them ([`fill`]) and resetting them to their defaults ([`reset`]).
 //!
 //! A separate strategy, like text extraction and signing: parsing a
 //! [`Document`] never reads the form, and the functions here read only the
@@ -8,14 +8,16 @@
 //!
 //! Values are read as stored in the document. pdfrs never runs the form's
 //! JavaScript: calculated fields (`/CO`) are not recomputed and formatting
-//! actions (`/AA`) are not applied. XFA form data is not read.
+//! actions (`/AA`) are not applied. XFA form data is not read; a hybrid
+//! form's XFA part can be removed when filling ([`FillOptions::remove_xfa`]).
 
 mod appearance;
 mod fill;
+mod pdfa;
 mod read;
 
 pub use crate::appearance::truetype::TrueTypeFont;
-pub use fill::{AppearanceMode, FillOptions, fill, fill_appended};
+pub use fill::{AppearanceMode, FillOptions, fill, fill_appended, reset, reset_appended};
 
 use crate::document::Document;
 use crate::error::Result;

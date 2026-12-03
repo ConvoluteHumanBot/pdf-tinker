@@ -136,6 +136,8 @@ enum FieldFont<'a> {
         name: Vec<u8>,
         widths: Widths,
         metrics: Metrics,
+        /// Whether the font program is in the document (PDF/A requires it).
+        embedded: bool,
     },
     /// The caller's TrueType font, embedded once for all fields.
     Embedded,
@@ -190,6 +192,7 @@ fn standard_font<'a>(name: &[u8], resource_name: &[u8]) -> Option<FieldFont<'a>>
         name: resource_name.to_vec(),
         widths,
         metrics,
+        embedded: false,
     })
 }
 
@@ -244,6 +247,7 @@ fn field_font<'a>(doc: &Document<'a>, dr_fonts: Option<&Dict<'a>>, font_name: &[
                 missing: metric("MissingWidth").unwrap_or(0.0),
             },
             metrics,
+            embedded,
         });
     }
     if embedded {
@@ -505,6 +509,7 @@ pub(super) fn generate<'a>(
     acroform: Option<&Dict<'a>>,
     jobs: Vec<Job<'_, 'a>>,
     caller_font: Option<&TrueTypeFont>,
+    pdfa: bool,
 ) -> Result<()> {
     let dr_fonts = acroform
         .and_then(|a| a.get("DR"))
@@ -530,16 +535,25 @@ pub(super) fn generate<'a>(
             .as_ref()
             .and_then(|n| field_font(doc, dr_fonts.as_ref(), n))
             .filter(|f| f.covers(&text));
+        // With a caller font, or in a PDF/A document, nothing is drawn with
+        // a font that is not embedded (ISO 19005-2 6.2.11.4.1).
+        let embedded_only = caller_font.is_some() || pdfa;
+        let not_embedded = own
+            .as_ref()
+            .is_some_and(|f| !matches!(f, FieldFont::WinAnsi { embedded: true, .. }));
         let font = match (own, caller_font) {
-            (Some(font), _) => font,
-            (None, Some(_)) => {
+            (Some(font), _) if !(embedded_only && not_embedded) => font,
+            (_, Some(_)) => {
                 caller_text.push_str(&text);
                 FieldFont::Embedded
             }
-            (None, None) => {
+            (own, None) => {
                 return Err(Error::FormField {
                     field: job.field.name.clone(),
-                    reason: "the field's font cannot draw this text: set FillOptions::font",
+                    reason: match own {
+                        Some(_) => "PDF/A needs embedded fonts and the field's font is not: set FillOptions::font",
+                        None => "the field's font cannot draw this text: set FillOptions::font",
+                    },
                 });
             }
         };

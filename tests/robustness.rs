@@ -52,6 +52,18 @@ fn exercise(data: &[u8]) {
                     let _ = reread.form_fields();
                 }
             }
+            // Generated appearances read /DA, /DR, /Rect, /MK and /BS from
+            // the damaged document; a reset touches every field.
+            let generate = FillOptions::default().with_remove_xfa(true);
+            let results = [
+                pdfrs::form::fill(&doc, &[("Name", FieldValue::Text("x".into()))], &generate),
+                pdfrs::form::reset(&doc, None, &generate),
+                pdfrs::form::reset(&doc, None, &options),
+            ];
+            for result in results.into_iter().flatten() {
+                let reread = Document::parse(&result).expect("filled output parses");
+                assert!(!reread.is_repaired(), "filled output needs no repair");
+            }
         }
         let options = pdfrs::sign::SignOptions::default().with_reserved_size(16);
         if let Ok(prepared) = pdfrs::sign::prepare(&doc, &options) {
