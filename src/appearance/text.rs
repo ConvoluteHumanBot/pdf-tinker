@@ -151,15 +151,16 @@ pub(crate) fn wrap(paragraphs: &[Vec<Glyph>], space: Glyph, max: f64, breakable:
     Some(lines)
 }
 
-/// The Helvetica glyph for `c`: its WinAnsi code (`?` if it has none).
+/// The Helvetica glyph for `c` (its WinAnsi code), if WinAnsiEncoding has
+/// one: a character it lacks is never replaced.
 #[cfg_attr(not(feature = "sign"), allow(dead_code))]
-pub(crate) fn helvetica_glyph(c: char) -> Glyph {
-    let code = win_ansi_code(c);
-    Glyph {
+pub(crate) fn helvetica_glyph(c: char) -> Option<Glyph> {
+    let code = win_ansi(c)?;
+    Some(Glyph {
         code: u16::from(code),
         width: width(code),
         space: code == b' ',
-    }
+    })
 }
 
 /// Helvetica width of a WinAnsi code, in 1/1000 em.
@@ -168,18 +169,6 @@ pub(crate) fn width(code: u8) -> f64 {
         .checked_sub(0x20)
         .and_then(|i| HELVETICA_WIN_ANSI.get(usize::from(i)));
     f64::from(w.copied().unwrap_or(0))
-}
-
-/// WinAnsiEncoding bytes for `text` (ISO 32000-1 Annex D); characters it
-/// lacks become `?`, tabs become spaces.
-#[cfg(test)]
-fn win_ansi_bytes(text: &str) -> Vec<u8> {
-    text.chars().map(win_ansi_code).collect()
-}
-
-#[cfg_attr(not(feature = "sign"), allow(dead_code))]
-fn win_ansi_code(c: char) -> u8 {
-    win_ansi(c).unwrap_or(b'?')
 }
 
 /// The WinAnsiEncoding code of `c` (tabs read as spaces), if it has one.
@@ -245,7 +234,12 @@ mod tests {
 
     #[test]
     fn win_ansi_mapping() {
-        assert_eq!(win_ansi_bytes("Città € – “x”\tΩ"), b"Citt\xe0 \x80 \x96 \x93x\x94 ?");
+        // ISO 32000-1 Annex D; tabs read as spaces; Ω has no code.
+        let codes: Vec<Option<u8>> = "Città € – “x”\tΩ".chars().map(win_ansi).collect();
+        let expected = b"Citt\xe0 \x80 \x96 \x93x\x94 ".map(Some);
+        assert_eq!(codes[..expected.len()], expected);
+        assert_eq!(codes.last(), Some(&None));
+        assert!(helvetica_glyph('Ω').is_none());
     }
 
     #[test]
@@ -262,7 +256,11 @@ mod tests {
     }
 
     fn helvetica(text: &str) -> Vec<Glyph> {
-        text.chars().map(helvetica_glyph).collect()
+        text.chars().map(|c| helvetica_glyph(c).unwrap()).collect()
+    }
+
+    fn space() -> Glyph {
+        helvetica_glyph(' ').unwrap()
     }
 
     fn text_of(lines: &[Vec<Glyph>]) -> Vec<String> {
@@ -274,7 +272,7 @@ mod tests {
 
     fn lines(text: &str, max: f64) -> Vec<String> {
         let paragraphs: Vec<Vec<Glyph>> = text.split('\n').map(helvetica).collect();
-        text_of(&wrap(&paragraphs, helvetica_glyph(' '), max, 0.0).unwrap())
+        text_of(&wrap(&paragraphs, space(), max, 0.0).unwrap())
     }
 
     /// `fit_text` with Helvetica: the size and the lines as text.
@@ -282,7 +280,7 @@ mod tests {
         let paragraphs: Vec<Vec<Glyph>> = paragraphs.iter().map(|p| helvetica(p)).collect();
         let (size, lines) = fit_text(
             &paragraphs,
-            helvetica_glyph(' '),
+            space(),
             HELVETICA_METRICS,
             fixed,
             width,
@@ -303,7 +301,7 @@ mod tests {
         // A word wider than a line is broken between characters.
         assert_eq!(lines("x aaaaaaa", 1668.0), ["x", "aaa", "aaa", "a"]);
         // ... only if it is wider than `breakable`.
-        let space = helvetica_glyph(' ');
+        let space = space();
         assert!(wrap(&[helvetica("aaaaaaa")], space, 1668.0, 3892.0).is_none());
         assert!(wrap(&[helvetica("aaaaaaa")], space, 1668.0, 3891.0).is_some());
         // A character wider than a line cannot be placed.

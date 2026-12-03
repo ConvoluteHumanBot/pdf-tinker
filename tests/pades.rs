@@ -1252,8 +1252,8 @@ fn write_samples_for_external_validation() {
 
     // PDF/A-2b (for veraPDF), with `PDFRS_PDFA_ICC=<sRGB ICC profile>` for
     // the output intent; `PDFRS_PDFA_FONT=<.ttf>` adds a sample with a real
-    // font. Expected: every pdfa_*.pdf conforms except pdfa_helvetica.pdf
-    // (Helvetica is not embedded).
+    // font. Expected: every pdfa_*.pdf conforms. Text without a font
+    // (Helvetica, not embedded) is refused rather than written.
     let Some(icc) = std::env::var_os("PDFRS_PDFA_ICC") else {
         return;
     };
@@ -1272,11 +1272,17 @@ fn write_samples_for_external_validation() {
             "pdfa_test_font.pdf",
             visible(Appearance::default().with_font(test).with_text("AB \u{C4}\n\u{3A9} BA")),
         ),
-        (
-            "pdfa_helvetica.pdf",
-            visible(Appearance::default().with_text("Signed by Alice")),
-        ),
     ];
+    let helvetica = pades::sign(
+        &doc,
+        &visible(Appearance::default().with_text("Signed by Alice")),
+        &signer(false),
+    );
+    assert!(
+        matches!(helvetica, Err(Error::InvalidInput(_))),
+        "{:?}",
+        helvetica.map(|v| v.len())
+    );
     for (name, opts) in samples {
         let signed = pades::sign(&doc, &opts, &signer(false)).unwrap();
         std::fs::write(dir.join(name), signed).unwrap();

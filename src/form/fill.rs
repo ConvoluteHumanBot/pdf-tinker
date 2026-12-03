@@ -9,10 +9,10 @@
 use std::collections::HashSet;
 
 use super::appearance::{self, Job, Shown};
-use super::pdfa::pdfa_part;
 use super::read;
 use super::{FieldFlags, FieldType, FieldValue, FormField};
 use crate::acroform::{self, DocMdpPermissions, Field};
+use crate::appearance::pdfa::pdfa_part;
 use crate::appearance::truetype::TrueTypeFont;
 use crate::document::Document;
 use crate::error::{Error, Result};

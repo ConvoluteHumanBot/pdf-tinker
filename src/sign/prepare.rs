@@ -392,7 +392,7 @@ fn fill_field<'a>(
     if let Some(look) = appearance {
         let mut looks = Looks {
             look,
-            shared: appearance::Shared::default(),
+            shared: appearance::Shared::for_document(doc),
             by_size: HashMap::new(),
         };
         match dict.get("Kids").cloned() {
@@ -635,7 +635,7 @@ fn single_widget_field<'a>(
     lock: Option<ObjId>,
 ) -> Result<ObjId> {
     let rect = options.rect.unwrap_or_default();
-    let mut shared = appearance::Shared::default();
+    let mut shared = appearance::Shared::for_document(doc);
     let appearance_stream = match (&options.appearance, options.rect) {
         (Some(look), Some(r)) => appearance::build(update, r, page.rotation(), look, &mut shared)?,
         _ => empty_appearance(rect),
@@ -737,7 +737,7 @@ fn multi_widget_field<'a>(
     lock: Option<ObjId>,
 ) -> Result<ObjId> {
     let field_id = update.allocate();
-    let mut shared = appearance::Shared::default();
+    let mut shared = appearance::Shared::for_document(doc);
     // Appearance stream per (visible, width, height, rotation).
     let mut appearances: HashMap<(bool, u64, u64, i32), ObjId> = HashMap::new();
     // Pages in first-use order, each with its widgets.
