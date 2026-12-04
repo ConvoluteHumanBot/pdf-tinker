@@ -2,12 +2,13 @@
 //! write them (visible signatures, filled form fields): text layout with
 //! Helvetica or an embedded TrueType font, font embedding, and widget
 //! rotation. `place` (drawing an appearance into page content) is shared by
-//! form flattening and appending pages; the rest is built only with `sign`
-//! or `form`.
+//! form flattening and appending pages, which also reads `pdfa`; the rest is
+//! built only with `sign` or `form`.
 
 #[cfg(any(feature = "sign", feature = "form"))]
 pub(crate) mod embed;
-#[cfg(any(feature = "sign", feature = "form"))]
+// Appending reads the PDF/UA declaration only.
+#[cfg_attr(not(any(feature = "sign", feature = "form")), allow(dead_code))]
 pub(crate) mod pdfa;
 #[cfg(any(feature = "form", feature = "append"))]
 pub(crate) mod place;
@@ -16,10 +17,8 @@ pub(crate) mod text;
 #[cfg(any(feature = "sign", feature = "form"))]
 pub(crate) mod truetype;
 
-#[cfg(any(feature = "sign", feature = "form"))]
 use crate::object::Name;
 
-#[cfg(any(feature = "sign", feature = "form"))]
 pub(crate) fn key(k: &str) -> Name<'static> {
     Name::new(k.as_bytes().to_vec())
 }

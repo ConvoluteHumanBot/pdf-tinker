@@ -143,6 +143,58 @@ impl<'a> Structure<'a> {
         page_id: ObjId,
         widget_id: ObjId,
     ) -> Option<i64> {
+        let element = |parent_ref: ObjId| {
+            let mut objr = Dict::new();
+            objr.insert(key("Type"), name("OBJR"));
+            objr.insert(key("Obj"), Object::Reference(widget_id));
+            objr.insert(key("Pg"), Object::Reference(page_id));
+            let mut element = Dict::new();
+            element.insert(key("Type"), name("StructElem"));
+            element.insert(key("S"), name("Form"));
+            element.insert(key("P"), Object::Reference(parent_ref));
+            element.insert(key("Pg"), Object::Reference(page_id));
+            element.insert(key("K"), Object::Dictionary(objr));
+            element
+        };
+        self.add_element(doc, update, element, Object::Reference)
+    }
+
+    /// Records a new page showing one figure: a new `/Figure` element with
+    /// the alternative text `alt`, holding the page's marked content 0, as
+    /// the last kid of the document element (the root's only kid, else the
+    /// root), and the page's parent-tree entry (`[element]`). Returns the
+    /// page's `/StructParents` key.
+    #[cfg(feature = "append")]
+    pub(crate) fn added_figure(
+        &mut self,
+        doc: &Document<'a>,
+        update: &mut IncrementalUpdate<'_, 'a>,
+        page_id: ObjId,
+        alt: &str,
+    ) -> Option<i64> {
+        let element = |parent_ref: ObjId| {
+            let mut element = Dict::new();
+            element.insert(key("Type"), name("StructElem"));
+            element.insert(key("S"), name("Figure"));
+            element.insert(key("P"), Object::Reference(parent_ref));
+            element.insert(key("Pg"), Object::Reference(page_id));
+            element.insert(key("K"), Object::Integer(0));
+            element.insert(key("Alt"), crate::write::text_string(alt));
+            element
+        };
+        self.add_element(doc, update, element, |id| Object::Array(vec![Object::Reference(id)]))
+    }
+
+    /// Adds a new structure element, built by `element` given its parent,
+    /// as the last kid of the document element (or the root), with the
+    /// parent-tree entry `entry(element)` at a new key, which it returns.
+    fn add_element(
+        &mut self,
+        doc: &Document<'a>,
+        update: &mut IncrementalUpdate<'_, 'a>,
+        element: impl FnOnce(ObjId) -> Dict<'a>,
+        entry: impl FnOnce(ObjId) -> Object<'a>,
+    ) -> Option<i64> {
         let struct_key = self.next_key;
         let next_key = struct_key.checked_add(1)?;
         let parent = self.document_element(doc);
@@ -155,17 +207,7 @@ impl<'a> Structure<'a> {
             None => self.root_ref(update),
         };
         let element_id = update.allocate();
-        let mut objr = Dict::new();
-        objr.insert(key("Type"), name("OBJR"));
-        objr.insert(key("Obj"), Object::Reference(widget_id));
-        objr.insert(key("Pg"), Object::Reference(page_id));
-        let mut element = Dict::new();
-        element.insert(key("Type"), name("StructElem"));
-        element.insert(key("S"), name("Form"));
-        element.insert(key("P"), Object::Reference(parent_ref));
-        element.insert(key("Pg"), Object::Reference(page_id));
-        element.insert(key("K"), Object::Dictionary(objr));
-        self.elements.insert(element_id, element);
+        self.elements.insert(element_id, element(parent_ref));
         match (parent, parent_dict) {
             (Some(parent_id), Some(mut parent)) => {
                 append_kid(doc, &mut parent, element_id);
@@ -177,7 +219,7 @@ impl<'a> Structure<'a> {
             }
         }
         self.next_key = next_key;
-        self.set_entry(struct_key, Object::Reference(element_id));
+        self.set_entry(struct_key, entry(element_id));
         self.root
             .insert(key("ParentTreeNextKey"), Object::Integer(self.next_key));
         self.root_changed = true;

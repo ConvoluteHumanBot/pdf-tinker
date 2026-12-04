@@ -1,6 +1,6 @@
 //! Appending pages at the end of a document, as a new revision (incremental
 //! update): pages of other PDF documents (or of the same one), whole
-//! documents, and blank pages. Images come next.
+//! documents, JPEG and PNG images, and blank pages.
 //!
 //! A separate strategy, like text extraction, signing and form editing: it
 //! reads only what the operation needs. From the target: the catalog, the
@@ -19,6 +19,7 @@
 
 mod catalog;
 mod copy;
+mod image;
 mod import;
 mod tree;
 
@@ -37,11 +38,13 @@ const MAX_PAGE_SIDE: f64 = 14_400.0;
 /// What to append: each source adds one or more pages, in order.
 ///
 /// Build it with a constructor ([`Source::document`], [`Source::pages`],
-/// [`Source::blank`]). Sources of other documents borrow them: `'s` is the
-/// borrow, `'b` the lifetime of the document's bytes.
+/// [`Source::image`], [`Source::blank`]). Sources borrow their documents and
+/// image bytes: `'s` is the borrow, `'b` the lifetime of a document's bytes.
 #[derive(Debug, Clone)]
 pub struct Source<'s, 'b> {
     kind: Kind<'s, 'b>,
+    /// Alternative text (images only).
+    alt: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +58,9 @@ enum Kind<'s, 'b> {
         /// `None`: every page.
         pages: Option<Vec<usize>>,
     },
+    Image {
+        data: &'s [u8],
+    },
 }
 
 impl<'s, 'b> Source<'s, 'b> {
@@ -63,6 +69,7 @@ impl<'s, 'b> Source<'s, 'b> {
     pub fn document(doc: &'s Document<'b>) -> Self {
         Source {
             kind: Kind::Pages { doc, pages: None },
+            alt: None,
         }
     }
 
@@ -74,6 +81,7 @@ impl<'s, 'b> Source<'s, 'b> {
                 doc,
                 pages: Some(pages.into_iter().collect()),
             },
+            alt: None,
         }
     }
 
@@ -85,13 +93,62 @@ impl<'s, 'b> Source<'s, 'b> {
     pub fn blank(width: f64, height: f64) -> Self {
         Source {
             kind: Kind::Blank { width, height },
+            alt: None,
         }
+    }
+
+    /// A JPEG or PNG image (the file's bytes) on a page of its own.
+    ///
+    /// - **Page size:** the image's size at its resolution (the JFIF or
+    ///   EXIF density of a JPEG, the `pHYs` chunk of a PNG; 72 dpi when it
+    ///   gives none), bounded to A4 turned like the image (portrait, or
+    ///   landscape for an image wider than tall), proportions kept. The
+    ///   image fills the page.
+    /// - **Orientation:** a JPEG's EXIF orientation is honoured: the image
+    ///   is shown upright, as image viewers show it.
+    /// - **Resolution:** an image finer than
+    ///   [`AppendOptions::max_image_dpi`] on its page (72 dpi by default) is
+    ///   resampled down to it, to keep the file small: a JPEG is decoded and
+    ///   encoded again ([`AppendOptions::jpeg_quality`]), a PNG compressed
+    ///   again without loss. Other images go in as they are: JPEG data
+    ///   untouched (`DCTDecode`), and PNG data untouched too when the PDF
+    ///   can use it (gray, RGB or palette, 8 bits or fewer, not interlaced,
+    ///   no transparency); otherwise the PNG is decoded and compressed again.
+    /// - **Transparency** (a PNG alpha channel or `tRNS`) becomes a soft
+    ///   mask (`/SMask`, PDF 1.4: the catalog's `/Version` is raised for an
+    ///   older document).
+    /// - **Tagged documents** (with a structure tree, marked, or declaring
+    ///   PDF/UA): the image is an artifact (`/Artifact`), or, with
+    ///   [`Source::with_alt_text`], a `/Figure` element with that
+    ///   alternative text. Untagged documents get the image alone.
+    ///
+    /// Supported: baseline and progressive 8-bit JPEG (gray, RGB, CMYK) and
+    /// every PNG (ISO/IEC 15948). Anything else, or a damaged file, is
+    /// refused ([`Error::InvalidInput`]). ICC profiles and gamma are
+    /// ignored: colours are taken as sRGB. A CMYK JPEG with an Adobe (APP14)
+    /// marker holds inverted values, as Adobe software writes them
+    /// (`/Decode [1 0 ...]`); one without it holds plain values.
+    pub fn image(data: &'s [u8]) -> Self {
+        Source {
+            kind: Kind::Image { data },
+            alt: None,
+        }
+    }
+
+    /// Sets the alternative text of an image source: in a tagged document
+    /// (one with a structure tree), the image becomes a `/Figure` element
+    /// with this `/Alt` text instead of an artifact. Ignored in untagged
+    /// documents. Only for [`Source::image`]: [`append`] refuses it on other
+    /// sources ([`Error::InvalidInput`]).
+    pub fn with_alt_text(mut self, text: impl Into<String>) -> Self {
+        self.alt = Some(text.into());
+        self
     }
 
     /// The indices of the pages this source adds (none for a blank page).
     fn indices(&self) -> Result<Vec<usize>> {
         match &self.kind {
-            Kind::Blank { .. } => Ok(Vec::new()),
+            Kind::Blank { .. } | Kind::Image { .. } => Ok(Vec::new()),
             Kind::Pages { pages: Some(pages), .. } => Ok(pages.clone()),
             Kind::Pages { doc, pages: None } => Ok((0..doc.page_count()?).collect()),
         }
@@ -100,7 +157,7 @@ impl<'s, 'b> Source<'s, 'b> {
     /// How many pages this source adds.
     fn page_count(&self) -> Result<usize> {
         match &self.kind {
-            Kind::Blank { .. } => Ok(1),
+            Kind::Blank { .. } | Kind::Image { .. } => Ok(1),
             Kind::Pages { pages: Some(pages), .. } => Ok(pages.len()),
             Kind::Pages { doc, pages: None } => doc.page_count(),
         }
@@ -152,18 +209,49 @@ pub enum Annotations {
 ///
 /// `#[non_exhaustive]`: build it with [`AppendOptions::default`] and the
 /// `with_*` methods.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AppendOptions {
     /// What happens to the annotations of imported pages. Default:
     /// [`Annotations::Keep`].
     pub annotations: Annotations,
+    /// The highest resolution of appended images on their page, in dots
+    /// per inch: finer images are resampled down to it (see
+    /// [`Source::image`]). Default: `Some(72)`, the screen resolution, which
+    /// keeps files small; use 150 or 300 for images that will be printed or
+    /// zoomed into. `None`: images keep every pixel.
+    pub max_image_dpi: Option<u32>,
+    /// The quality (1 to 100) of JPEG images encoded again after
+    /// resampling. Default: 85. Higher is sharper and larger.
+    pub jpeg_quality: u8,
+}
+
+impl Default for AppendOptions {
+    fn default() -> Self {
+        AppendOptions {
+            annotations: Annotations::default(),
+            max_image_dpi: Some(72),
+            jpeg_quality: 85,
+        }
+    }
 }
 
 impl AppendOptions {
     /// Sets [`AppendOptions::annotations`].
     pub fn with_annotations(mut self, annotations: Annotations) -> Self {
         self.annotations = annotations;
+        self
+    }
+
+    /// Sets [`AppendOptions::max_image_dpi`].
+    pub fn with_max_image_dpi(mut self, dpi: Option<u32>) -> Self {
+        self.max_image_dpi = dpi;
+        self
+    }
+
+    /// Sets [`AppendOptions::jpeg_quality`].
+    pub fn with_jpeg_quality(mut self, quality: u8) -> Self {
+        self.jpeg_quality = quality;
         self
     }
 }
@@ -223,6 +311,11 @@ fn update<'d, 'a>(
     sources: &[Source<'_, '_>],
     options: &AppendOptions,
 ) -> Result<IncrementalUpdate<'d, 'a>> {
+    if !(1..=100).contains(&options.jpeg_quality) || options.max_image_dpi == Some(0) {
+        return Err(Error::InvalidInput(
+            "the JPEG quality must be between 1 and 100, and the maximum image resolution above 0",
+        ));
+    }
     let mut added = 0usize;
     for source in sources {
         check(source)?;
@@ -240,6 +333,11 @@ fn update<'d, 'a>(
     let mut catalog = catalog::CatalogEdit::load(doc)?;
     let tree = tree::PageTree::load(doc, &mut update, &mut catalog, added)?;
     let mut shared = import::Shared::new(copy::MAX_COPIED_OBJECTS);
+    let has_images = sources.iter().any(|s| matches!(s.kind, Kind::Image { .. }));
+    let mut tagging = match has_images {
+        true => image::Tagging::of(doc),
+        false => image::Tagging::None,
+    };
     let mut pages = Vec::with_capacity(added);
     for source in sources {
         match &source.kind {
@@ -261,6 +359,21 @@ fn update<'d, 'a>(
                 )?;
                 pages.extend(new);
             }
+            Kind::Image { data } => {
+                let image = image::Image::read(data)?;
+                let alt = source.alt.as_deref();
+                let page = image::add(
+                    doc,
+                    &mut update,
+                    &tree,
+                    &image,
+                    alt,
+                    options,
+                    &mut tagging,
+                    &mut shared.version,
+                )?;
+                pages.push(page);
+            }
         }
     }
     tree.finish(&mut update, pages);
@@ -271,12 +384,21 @@ fn update<'d, 'a>(
     catalog::register_layers(doc, &mut update, &mut catalog, &layers);
     catalog::raise_version(doc, &mut catalog, version);
     catalog.write(&mut update)?;
+    // After the catalog: a direct structure tree root is pointed to from the
+    // catalog as the update leaves it.
+    tagging.write(&mut update);
     Ok(update)
 }
 
 /// Refuses sources that cannot be appended, before anything is written.
 fn check(source: &Source<'_, '_>) -> Result<()> {
+    if source.alt.is_some() && !matches!(source.kind, Kind::Image { .. }) {
+        return Err(Error::InvalidInput("alternative text is for image sources only"));
+    }
     match &source.kind {
+        Kind::Image { data } => {
+            image::Image::read(data)?;
+        }
         Kind::Blank { width, height } => {
             let valid = |side: f64| (MIN_PAGE_SIDE..=MAX_PAGE_SIDE).contains(&side);
             if !(valid(*width) && valid(*height)) {

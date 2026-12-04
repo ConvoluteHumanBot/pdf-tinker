@@ -100,7 +100,7 @@ impl<'d, 'a> IncrementalUpdate<'d, 'a> {
 
     /// The object this update sets for `id` so far, if any (not reserved
     /// numbers or pre-serialized bodies).
-    #[cfg(any(feature = "sign", feature = "form"))]
+    #[cfg(any(feature = "sign", feature = "form", feature = "append"))]
     pub(crate) fn pending(&self, id: ObjId) -> Option<&Object<'a>> {
         match self.objects.get(&id.number) {
             Some((generation, Body::Object(obj))) if *generation == id.generation => Some(obj),

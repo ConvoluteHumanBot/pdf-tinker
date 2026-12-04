@@ -52,9 +52,13 @@ mod acroform;
 mod appearance;
 mod document;
 mod error;
+// Raster images (JPEG as is, shared by signing and appending; PNG and JPEG
+// decoding, resampling and encoding for appending).
 mod filters;
 #[cfg(feature = "form")]
 pub mod form;
+#[cfg(any(feature = "sign", feature = "append"))]
+mod image;
 // Font decoding and the content interpreter are only needed by
 // content-based strategies; signing-only builds can leave them out.
 #[cfg(feature = "text")]
@@ -68,8 +72,9 @@ mod parser;
 #[cfg(feature = "sign")]
 pub mod sign;
 // Widgets in the logical structure of tagged PDFs, shared by form editing
-// and signing.
-#[cfg(any(feature = "sign", feature = "form"))]
+// and signing; appending adds figures.
+#[cfg(any(feature = "sign", feature = "form", feature = "append"))]
+#[cfg_attr(not(any(feature = "sign", feature = "form")), allow(dead_code))]
 mod tagged;
 #[cfg(feature = "text")]
 pub mod text;

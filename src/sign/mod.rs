@@ -44,7 +44,8 @@ use std::time::SystemTime;
 
 pub use crate::acroform::DocMdpPermissions;
 pub use crate::appearance::truetype::TrueTypeFont;
-pub use appearance::{Appearance, ImagePosition, JpegImage};
+pub use crate::image::JpegImage;
+pub use appearance::{Appearance, ImagePosition};
 pub use prepare::{PreparedSignature, prepare};
 pub use read::{Coverage, SignatureInfo};
 pub use seed::{CertSeedValue, LockDocument, SeedValue, SignaturePolicy, TimestampSeed};
