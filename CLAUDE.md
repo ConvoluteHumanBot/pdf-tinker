@@ -180,7 +180,7 @@ Active branches:
 
 | Branch | Worktree | Task file | Scope |
 |---|---|---|---|
-| `attachment` | `../pdfrs-attachment` | `ATTACHMENT.md` | Appending pages of other PDFs, whole PDFs and images at the end of a PDF, as a new revision (not ISO embedded-file attachments) |
+| `append` | `../pdfrs-append` | `APPEND.md` | Appending pages of other PDFs, whole PDFs and images at the end of a PDF, as a new revision (not ISO embedded-file attachments) |
 
 Closed branches (their task files stay in the repo as the record; to resume, recreate the branch from `main` with the same name and continue the task file):
 
@@ -287,7 +287,7 @@ Next (see the README roadmap):
   - **Step 9 merged (PR #8):** adding fields (`form::add_fields`): text, check box, radio buttons, combo and list box, empty signature field (push buttons not supported); dotted names add missing parents; values checked as when filling; appearances generated (Helvetica or a caller font, PDF/A and PDF/UA rules as for filling; buttons drawn with paths, no font); tagged documents get a `/Form` element per widget and `/Tabs /S`. Refused in certified documents and for FieldMDP-locked names. Checked: every corpus document gets new fields with its text unchanged; pypdf and PyMuPDF read them back; veraPDF PDF/UA-1 adds only the non-embedded Helvetica rule. **PDF/UA:** documents declaring it (XMP `pdfuaid:part`) follow PDF/A's font rule in filling, flattening, adding fields and visible signatures (ISO 14289-1 7.21.4.1), and new visible fields need a tooltip.
   - **Step 10 merged (PR #11):** NoRotate widgets when flattening, structure trees edited in place (direct roots, ID tree), regenerated appearances keep a matching `/BBox` and `/Matrix` (EU DSS then rates certified fills as form filling). Validators, MuPDF renders and veraPDF PDF/UA-1 as before.
   - **Not done (possible later improvements):** push buttons, writing rich text.
-- [ ] Appending pages, PDFs and images at the end of a document, as a new revision: in progress on branch `attachment`, see `ATTACHMENT.md` (maintainer, 2026-12-04; ISO file attachments are not part of it)
+- [ ] Appending pages, PDFs and images at the end of a document, as a new revision: in progress on branch `append` (module and feature `append`), see `APPEND.md` (maintainer, 2026-12-04; ISO file attachments are not part of it)
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
