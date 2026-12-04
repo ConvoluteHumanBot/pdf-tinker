@@ -143,6 +143,8 @@ All settled with the maintainer on 2026-12-03.
   - **pyHanko (`tagged_approved.pdf` vs `approved_twice.pdf`, `PDFRS_PADES_OUT`):** after an approval signature, a second visible signature on an untagged document is rated FORM_FILLING for the first; on a tagged document its structure changes (root, document element, parent tree) are not explained by pyHanko's default diff policy, so the first signature's later revision is rated OTHER (`docmdp_ok=False`). The spec does not restrict changes after approval signatures; certified documents were already rated OTHER for visible new fields (both variants). **Kept (maintainer, 2026-12-03):** pdfrs follows ISO 32000 and PDF/UA; a validator that rates the structure update otherwise departs from the standard, not pdfrs (the same rule as "spec over validator defaults"). Applies to `add_fields` too.
   - **Not done:** push buttons (actions), rich text, `/D` (down) appearances, new fields' position in the structure order (always last).
 
+- [x] **Signing speed after steps 1–9 (pdf-bench, 2026-12-04).** The full run at cb18d17 measured the whole machine about 15% slower than on 2026-12-01 (MuPDF, pypdf and OpenPDF too), so pdfrs was compared A/B with e96c1d5 (the last signing results), pdfrs only, alternating builds, 30 iterations per document. Extraction is unchanged. Invisible signatures (P-256, where the key operation is ~0.1 ms) were 14% slower: `Structure::load` read the whole parent tree even when no widget joins the structure (~40 µs on tagged documents), and `prepare_with` walked the field tree twice (DocMDP permissions, then free names). Fixed: the structure is loaded only when a widget has an area, and `acroform::fields` is walked once (`docmdp_permissions_in`, `new_field_name` from the list; `field_names` removed). Now +5% (+206 µs over 14 documents, 15 µs each on average). RSA-2048 differences are within its noise. Peak memory +0.4 MB on every document, from the larger binary (forms, PDF/UA, structure: 1.47 → 1.97 MB), not per-document work.
+
 ## External validators: pyHanko, iText, EU DSS (2026-12-04)
 
 Maintainer's request: validate along pyHanko with other established libraries. Only called, never copied from (iText is AGPL, DSS LGPL: run locally as tools, never bundled).
@@ -231,6 +233,8 @@ Every change outside this feature's own module(s), so the main session can merge
 - `tests/corpus.rs` (decision 11): `corpus_documents_can_be_signed` signs invisibly and visibly.
 - `tests/signing.rs` (decision 11): two tests above; the PDF/UA font check gives its visible signatures a tooltip.
 - `tests/pades.rs` (decision 11): `write_samples_for_external_validation` writes `tagged_approved.pdf`, `approved_twice.pdf`, `tagged_certified_approved.pdf`, `tagged_invisible_then_visible.pdf` (the last added 2026-12-04, uncommitted).
+- `src/acroform.rs` (signing speed, 2026-12-04): `fields` no longer gated to `form`; `docmdp_permissions_in` (from collected fields); `field_names` removed (no behaviour change).
+- `src/sign/prepare.rs` (signing speed, 2026-12-04): one field walk per signature; the structure tree is loaded only for visible widgets (output unchanged).
 
 ## Proposals (not done)
 

@@ -165,6 +165,8 @@ pub(crate) fn prepare_with<'a>(
         ));
     }
     let mut update = IncrementalUpdate::new(doc)?;
+    // The field tree, walked once: new names and the DocMDP permissions.
+    let fields = acroform::fields(doc)?;
 
     let target = if options.create_field {
         // ISO 32000-2 12.7.5.5: in PDF 2.0, "signature fields shall never
@@ -175,7 +177,7 @@ pub(crate) fn prepare_with<'a>(
                  sign once per place instead of using additional widgets",
             ));
         }
-        let name = new_field_name(doc, options)?;
+        let name = new_field_name(&fields, options)?;
         // ISO 14289-1 7.18.1: a visible field's tooltip is its accessible
         // name (zero-size widgets are not checked, as veraPDF reads it).
         let visible = sub_filter != SubFilter::EtsiRfc3161
@@ -205,7 +207,7 @@ pub(crate) fn prepare_with<'a>(
         .ok_or(Error::InvalidInput("the catalog is not an indirect object"))?;
 
     let is_timestamp = sub_filter == SubFilter::EtsiRfc3161;
-    let permitted = acroform::docmdp_permissions(doc)?;
+    let permitted = acroform::docmdp_permissions_in(doc, &fields)?;
     if options.certification.is_some() {
         if is_timestamp {
             return Err(Error::InvalidInput("a document timestamp cannot certify a document"));
@@ -266,7 +268,11 @@ pub(crate) fn prepare_with<'a>(
             // `plan` refuses to lock with a document timestamp.
             let lock_id = plan.lock.then(|| update.add(Object::Dictionary(new_lock())));
             // Visible widgets join the logical structure of tagged documents.
-            let mut structure = if is_timestamp { None } else { Structure::load(doc) };
+            // Invisible ones never do, so the structure (whose parent tree
+            // can be large) is read only when a widget has an area.
+            let visible = !is_timestamp
+                && (options.rect.is_some_and(has_area) || options.additional_widgets.iter().any(|w| has_area(w.rect)));
+            let mut structure = if visible { Structure::load(doc) } else { None };
             let new = NewField {
                 name,
                 sig_id,
@@ -341,17 +347,17 @@ enum Target<'a> {
 
 /// The name of a new field: [`SignOptions::field_name`], which must be
 /// free, or the first free `SignatureN`.
-fn new_field_name(doc: &Document<'_>, options: &SignOptions) -> Result<String> {
-    let existing = acroform::field_names(doc)?;
+fn new_field_name(fields: &[acroform::Field<'_>], options: &SignOptions) -> Result<String> {
+    let existing: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
     match &options.field_name {
         Some(n) if n.is_empty() || n.contains('.') => {
             Err(Error::InvalidInput("field names must be non-empty and contain no '.'"))
         }
-        Some(n) if existing.contains(n) => Err(Error::InvalidInput("a field with this name already exists")),
+        Some(n) if existing.contains(&n.as_str()) => Err(Error::InvalidInput("a field with this name already exists")),
         Some(n) => Ok(n.clone()),
         None => Ok((1..)
             .map(|i| format!("Signature{i}"))
-            .find(|n| !existing.contains(n))
+            .find(|n| !existing.contains(&n.as_str()))
             .unwrap_or_default()),
     }
 }
