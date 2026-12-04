@@ -1,6 +1,6 @@
-# ATTACHMENT.md — appending pages, documents and images
+# APPEND.md — appending pages, documents and images
 
-Task file of the `attachment` branch (worktree `../pdfrs-attachment`). Written by the main session as the initial brief; from now on only this branch edits it (see CLAUDE.md, "Parallel work").
+Task file of the `append` branch (worktree `../pdfrs-append`; created as `attachment` and renamed on 2026-12-04 to match the module and feature name). Written by the main session as the initial brief; from now on only this branch edits it (see CLAUDE.md, "Parallel work").
 
 ## Goal (maintainer, 2026-12-04)
 
@@ -11,7 +11,7 @@ Add pages at the **end** of a PDF, as a **new revision** (incremental update):
 - images, each becoming a page;
 - (to confirm) blank pages.
 
-**Not in scope:** ISO 32000 file attachments (embedded files, `/EmbeddedFiles`, `FileAttachment` annotations, PDF/A-3 associated files). The branch is called "attachment", but this work only appends pages. Real attachments may come later. To avoid confusing the two, the module and Cargo feature should get a name like `append` rather than `attachment` (decision 1).
+**Not in scope:** ISO 32000 file attachments (embedded files, `/EmbeddedFiles`, `FileAttachment` annotations, PDF/A-3 associated files). This work only appends pages; real attachments may come later. To avoid confusing the two, the branch, the module and the Cargo feature are all called `append`, never `attachment` (decision 1).
 
 ## Constraints (from CLAUDE.md, apply here too)
 
@@ -69,7 +69,7 @@ Proposals in *italics*; record each answer here with its date.
 
 The maintainer agreed to the proposals above on 2026-12-04. Where a proposal offered alternatives, the choice is still open and must be settled before that step:
 
-1. **Name:** module `pdfrs::append`, feature `append` (not default). Agreed.
+1. **Name:** module `pdfrs::append`, feature `append` (not default). Agreed; the branch, worktree and task file were renamed to `append` too (maintainer, 2026-12-04).
 2. **API:** one function taking a list of sources, one revision; `append` + `append_appended`; sources for pages, whole documents, images (and blank pages). Agreed.
 3. **Importing pages:** deep copy with new numbers, shared objects copied once, inherited attributes written on the page, streams copied as stored, structure links / outlines / destinations / labels / AcroForm not copied. Agreed. **Open:** annotations (drop widgets and internal links and keep the rest, or drop all by default with an option).
 4. **Images:** JPEG as is; PNG passthrough with predictors where possible; other formats not at first. Agreed. **Moving `JpegImage`** out of `sign/appearance.rs` into a shared crate-internal module (keeping `sign::JpegImage` as a re-export, signing output unchanged): approved. **Open:** PNGs that need re-encoding (write a deflate encoder, or refuse them at first).
