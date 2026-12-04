@@ -198,8 +198,12 @@ fn runs(numbers: impl Iterator<Item = u32>) -> Vec<(u32, u32)> {
     runs
 }
 
+/// Writes a cross-reference table. It starts with the entry of object 0, the
+/// head of the free list (ISO 32000-1 7.5.4), in a subsection of its own:
+/// not required in an update section, but common, and strict readers
+/// (pypdf) warn about a table whose first subsection doesn't start at 0.
 fn write_xref_table(out: &mut Vec<u8>, offsets: &BTreeMap<u32, (usize, u16)>, trailer: &Dict<'_>) {
-    out.extend_from_slice(b"xref\n");
+    out.extend_from_slice(b"xref\n0 1\n0000000000 65535 f\r\n");
     for (start, count) in runs(offsets.keys().copied()) {
         out.extend_from_slice(format!("{start} {count}\n").as_bytes());
         for n in start..start + count {
@@ -241,6 +245,18 @@ fn write_xref_stream(out: &mut Vec<u8>, number: u32, offsets: &BTreeMap<u32, (us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tables_start_with_the_free_list_head() {
+        let offsets = BTreeMap::from([(5, (100, 0)), (6, (200, 0)), (9, (300, 1))]);
+        let mut out = Vec::new();
+        write_xref_table(&mut out, &offsets, &Dict::new());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with(
+            "xref\n0 1\n0000000000 65535 f\r\n5 2\n0000000100 00000 n\r\n0000000200 00000 n\r\n\
+             9 1\n0000000300 00001 n\r\ntrailer\n"
+        ));
+    }
 
     #[test]
     fn runs_of_consecutive_numbers() {

@@ -138,6 +138,157 @@ fn corpus_documents_can_be_signed() {
     assert!(failures.is_empty(), "signing failures:\n{}", failures.join("\n"));
 }
 
+/// Appending a blank page to real documents: the result parses without
+/// repair, keeps the original bytes, has one more page (the last, blank),
+/// and every existing page extracts the same text. Repaired documents are
+/// skipped (they cannot be updated), and so are certified ones (refused).
+#[cfg(feature = "append")]
+#[test]
+fn corpus_documents_get_a_blank_page() {
+    use pdfrs::append::{self, AppendOptions, Source};
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("corpus");
+    let mut entries = pdfs_in(&dir);
+    entries.extend(pdfs_in(&dir.join("private")));
+    entries.sort();
+
+    let mut failures = Vec::new();
+    for (doc_index, pdf_path) in entries.iter().enumerate() {
+        let data = std::fs::read(pdf_path).unwrap();
+        let Ok(doc) = pdfrs::Document::parse(&data) else {
+            continue;
+        };
+        if doc.is_repaired() {
+            continue;
+        }
+        let updated = match append::append(&doc, &[Source::blank(595.0, 842.0)], &AppendOptions::default()) {
+            Ok(updated) => updated,
+            Err(pdfrs::Error::NotPermitted(_)) => continue,
+            Err(e) => {
+                failures.push(format!("document #{doc_index}: append failed: {e}"));
+                continue;
+            }
+        };
+        let check = || -> Result<(), String> {
+            if !updated.starts_with(&data) {
+                return Err("original bytes changed".into());
+            }
+            let new = pdfrs::Document::parse(&updated).map_err(|e| format!("does not parse: {e}"))?;
+            if new.is_repaired() {
+                return Err("the result needed repair".into());
+            }
+            let count = doc.page_count().map_err(|e| e.to_string())?;
+            if new.page_count().map_err(|e| e.to_string())? != count + 1 {
+                return Err("not one more page".into());
+            }
+            let last = new.page(count).map_err(|e| e.to_string())?;
+            if last.media_box() != pdfrs::Rect::new(0.0, 0.0, 595.0, 842.0) || last.rotation() != 0 {
+                return Err("the last page is not the new one".into());
+            }
+            let mut before = pdfrs::text::TextExtractor::new(&doc);
+            let mut after = pdfrs::text::TextExtractor::new(&new);
+            for page in 0..count {
+                if before.page_text(page).ok() != after.page_text(page).ok() {
+                    return Err(format!("text of page {page} changed"));
+                }
+            }
+            if !after.page_text(count).map_err(|e| e.to_string())?.is_empty() {
+                return Err("the new page has text".into());
+            }
+            Ok(())
+        };
+        if let Err(e) = check() {
+            failures.push(format!("document #{doc_index}: {e}"));
+        }
+    }
+    assert!(failures.is_empty(), "append failures:\n{}", failures.join("\n"));
+}
+
+/// Importing the pages of real documents: every document appended to
+/// itself (in each annotation mode) and to the next document of the corpus.
+/// The result parses without repair and keeps the original bytes, the
+/// existing pages extract the same text and, unless annotations are
+/// flattened (which draws them into the content), each imported page
+/// extracts exactly like its source page. Repaired and certified targets are
+/// skipped, as are repaired sources.
+#[cfg(feature = "append")]
+#[test]
+fn corpus_documents_get_imported_pages() {
+    use pdfrs::append::{self, Annotations, AppendOptions, Source};
+    use pdfrs::text::TextExtractor;
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("corpus");
+    let mut entries = pdfs_in(&dir);
+    entries.extend(pdfs_in(&dir.join("private")));
+    entries.sort();
+    let data: Vec<Vec<u8>> = entries.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let usable = |bytes: &[u8]| pdfrs::Document::parse(bytes).is_ok_and(|d| !d.is_repaired());
+
+    let texts = |doc: &pdfrs::Document<'_>| -> Vec<Option<String>> {
+        let mut extractor = TextExtractor::new(doc);
+        (0..doc.page_count().unwrap_or(0))
+            .map(|i| extractor.page_text(i).ok())
+            .collect()
+    };
+    let mut failures = Vec::new();
+    for (index, target_bytes) in data.iter().enumerate() {
+        if !usable(target_bytes) {
+            continue;
+        }
+        let target = pdfrs::Document::parse(target_bytes).unwrap();
+        let target_texts = texts(&target);
+        // (source index, annotation mode)
+        let mut runs: Vec<(usize, Annotations)> = [Annotations::Keep, Annotations::Flatten, Annotations::Remove]
+            .into_iter()
+            .map(|mode| (index, mode))
+            .collect();
+        if let Some(next) = (index + 1..data.len()).find(|&n| usable(&data[n])) {
+            runs.push((next, Annotations::Keep));
+        }
+        for (source_index, mode) in runs {
+            let source = pdfrs::Document::parse(&data[source_index]).unwrap();
+            let source_texts = texts(&source);
+            let options = AppendOptions::default().with_annotations(mode);
+            let label = format!("document #{index} + #{source_index} ({mode:?})");
+            let updated = match append::append(&target, &[Source::document(&source)], &options) {
+                Ok(updated) => updated,
+                Err(pdfrs::Error::NotPermitted(_)) => break,
+                Err(e) => {
+                    failures.push(format!("{label}: append failed: {e}"));
+                    continue;
+                }
+            };
+            let check = || -> Result<(), String> {
+                if !updated.starts_with(target_bytes) {
+                    return Err("original bytes changed".into());
+                }
+                let new = pdfrs::Document::parse(&updated).map_err(|e| format!("does not parse: {e}"))?;
+                if new.is_repaired() {
+                    return Err("the result needed repair".into());
+                }
+                let new_texts = texts(&new);
+                if new_texts.len() != target_texts.len() + source_texts.len() {
+                    return Err("wrong page count".into());
+                }
+                let (existing, imported) = new_texts.split_at(target_texts.len());
+                if let Some(page) = (0..existing.len()).find(|&p| existing[p] != target_texts[p]) {
+                    return Err(format!("text of existing page {page} changed"));
+                }
+                if mode != Annotations::Flatten {
+                    if let Some(page) = (0..imported.len()).find(|&p| imported[p] != source_texts[p]) {
+                        return Err(format!("imported page {page} extracts differently"));
+                    }
+                }
+                Ok(())
+            };
+            if let Err(e) = check() {
+                failures.push(format!("{label}: {e}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "import failures:\n{}", failures.join("\n"));
+}
+
 /// Invariant over real documents: words of a page's extracted text can be
 /// found by search on that page, with a non-empty box. Failure messages
 /// report positions only, never document text (the corpus may be private).

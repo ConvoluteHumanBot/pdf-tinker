@@ -470,6 +470,24 @@ fn form_creation_api() {
     };
 }
 
+#[cfg(feature = "append")]
+#[test]
+fn append_api() {
+    use pdfrs::append::{self, Annotations, AppendOptions, Source};
+    type Op = fn(&Document<'_>, &[Source<'_, '_>], &AppendOptions) -> pdfrs::Result<Vec<u8>>;
+    let _: [Op; 2] = [append::append, append::append_appended];
+    let _ = |doc: &Document<'_>| {
+        let _: [Source<'_, '_>; 3] = [
+            Source::blank(595.0, 842.0),
+            Source::document(doc),
+            Source::pages(doc, [0, 2]),
+        ];
+    };
+    let options = AppendOptions::default().with_annotations(Annotations::Flatten);
+    let _: Annotations = options.annotations;
+    let _ = [Annotations::Keep, Annotations::Remove, Annotations::default()];
+}
+
 #[cfg(feature = "form")]
 #[test]
 fn form_flattening_api() {
