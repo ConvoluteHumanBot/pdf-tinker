@@ -180,7 +180,13 @@ Active branches:
 
 | Branch | Worktree | Task file | Scope |
 |---|---|---|---|
-| `editing` | `../pdfrs-editing` | `EDITING.md` | AcroForm editing (filling form fields) |
+| `append` | `../pdfrs-append` | `APPEND.md` | Appending pages of other PDFs, whole PDFs and images at the end of a PDF, as a new revision (not ISO embedded-file attachments) |
+
+Closed branches (their task files stay in the repo as the record; to resume, recreate the branch from `main` with the same name and continue the task file):
+
+| Branch | Task file | Scope | Closed |
+|---|---|---|---|
+| `editing` | `EDITING.md` | AcroForm editing (steps 1–10, PRs #1–#11) | 2026-12-04, maintainer satisfied with the features |
 
 ## Status (work in progress)
 
@@ -259,7 +265,7 @@ Next (see the README roadmap):
   - **pyHanko comparison** (`PDFRS_TRUST_OUT=<dir> cargo test --features pades --test trust write_samples`, trust `root.pem`): the classic validator with hard-fail revocation and the DSS agrees on every sample (expired signer and expired TSA when checked at the timestamp time). On the revoked samples its full validation fails on the TSA's unrelated OCSP response; its `verify_crl` alone agrees with pdfrs. Its AdES-LTA mode reports INDETERMINATE on every sample because it doesn't pick up the TSA's revocation data from the DSS (not pursued).
 - [ ] Later: RSASSA-PSS, PKCS#12; trust: policy processing, indirect/delta CRLs, more name-constraint forms.
 - [x] PDF 2.0 single-widget rule (maintainer's decision, 2026-12-02): ISO 32000-2 12.7.5.5 says signature fields "shall never refer to more than one annotation" (new in 2.0, absent from ISO 32000-1 12.7.4.5). `additional_widgets` on a new field is `InvalidInput` when `read::is_pdf_2` (header version, or a later catalog `/Version`); PDF 1.x keeps the feature. Existing multi-widget fields made by the form author are still filled as they are.
-- [ ] AcroForm editing: in progress on branch `editing`, see `EDITING.md` for the decisions and details (settled 2026-12-03: feature `form`, not default; forms are a separate strategy).
+- [x] AcroForm editing (feature `form`, not default; forms are a separate strategy; settled 2026-12-03). Done on branch `editing`, closed 2026-12-04 (the maintainer is satisfied with the features; it can be reopened for later improvements). Decisions and details: `EDITING.md`.
   - **Step 1 merged (PR #1):** shared code moved to `appearance/` and `acroform.rs`, signing unchanged.
   - **Steps 2–4 merged (PR #2):** `Document::form_fields`; `form::fill` / `fill_appended` (incremental update, DocMDP P = 1 and FieldMDP locks refused, read-only only with `FillOptions::with_fill_read_only`, XFA refused); generated appearances (`AppearanceMode::Generate`, default) with the `/DA` font or a caller `TrueTypeFont`. Text that doesn't fit is refused, never cut: the same rule as visible signatures (if it ever changes, it changes for both). New `Error::FormField`. Clippy is clean in five combinations (all, default, none, `form` only, `sign` only).
   - **Corpus:** field names and values agree with pypdf on all 145 fields; filling keeps the original bytes and the extracted text. One private document is refused with generated appearances (two fields too small for their fixed `/DA` size).
@@ -280,7 +286,8 @@ Next (see the README roadmap):
   - **Step 8 merged (PR #7):** tagged documents keep their structure. A flattened widget's `/Form` element holds the drawing as marked content (MCID in the page's parent-tree entry) with `/PrintField` attributes; untagged widgets are drawn as artifacts; removed widgets (and elements left empty) leave the tree. veraPDF PDF/UA-1: no new failures on synthetic and tagged corpus documents. The parent tree and the ID tree are edited in place (only changed nodes are written, `/Limits` kept right, new keys at the end of the last leaf); detached elements leave the ID tree; a direct `/StructTreeRoot` becomes an indirect object when it changes (step 10, shared by signing through `src/tagged.rs`).
   - **Step 9 merged (PR #8):** adding fields (`form::add_fields`): text, check box, radio buttons, combo and list box, empty signature field (push buttons not supported); dotted names add missing parents; values checked as when filling; appearances generated (Helvetica or a caller font, PDF/A and PDF/UA rules as for filling; buttons drawn with paths, no font); tagged documents get a `/Form` element per widget and `/Tabs /S`. Refused in certified documents and for FieldMDP-locked names. Checked: every corpus document gets new fields with its text unchanged; pypdf and PyMuPDF read them back; veraPDF PDF/UA-1 adds only the non-embedded Helvetica rule. **PDF/UA:** documents declaring it (XMP `pdfuaid:part`) follow PDF/A's font rule in filling, flattening, adding fields and visible signatures (ISO 14289-1 7.21.4.1), and new visible fields need a tooltip.
   - **Step 10 merged (PR #11):** NoRotate widgets when flattening, structure trees edited in place (direct roots, ID tree), regenerated appearances keep a matching `/BBox` and `/Matrix` (EU DSS then rates certified fills as form filling). Validators, MuPDF renders and veraPDF PDF/UA-1 as before.
-  - **Not done yet:** push buttons, writing rich text.
+  - **Not done (possible later improvements):** push buttons, writing rich text.
+- [ ] Appending pages, PDFs and images at the end of a document, as a new revision: in progress on branch `append` (module and feature `append`), see `APPEND.md` (maintainer, 2026-12-04; ISO file attachments are not part of it)
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
