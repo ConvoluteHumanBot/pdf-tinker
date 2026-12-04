@@ -78,9 +78,19 @@ The maintainer agreed to the proposals above on 2026-12-04. Where a proposal off
 
    Implemented as `AppendOptions::annotations`: `Annotations::Keep` (the default), `Flatten` and `Remove`; see step 2.
 4. **Images:** JPEG as is; PNG passthrough with predictors where possible; other formats not at first. Agreed. **Moving `JpegImage`** out of `sign/appearance.rs` into a shared crate-internal module (keeping `sign::JpegImage` as a re-export, signing output unchanged): approved. **Open:** PNGs that need re-encoding (write a deflate encoder, or refuse them at first).
-5. **Page size and placement:** **open** (the image's own size at its resolution, or a given page size with the image fitted; EXIF orientation honoured or ignored).
+   **PNG re-encoding (maintainer, 2026-12-04):** use a very good library without `unsafe` if one exists, else write our own. Chosen: `miniz_oxide` 0.8 (MIT/Zlib/Apache-2.0, `#![forbid(unsafe_code)]`, as is its only dependency `adler2`; the default backend of flate2, used by the Rust standard library), an optional dependency enabled only by `append` (approved). It is used only to compress; reading keeps using pdfrs's own inflater.
+5. **Page size and placement (maintainer, 2026-12-04):**
+   - The image keeps its proportions. Its page is the image's size, bounded to A4, which is turned to follow the image's longer side (595.276 × 841.89 pt portrait, or 841.89 × 595.276 landscape).
+   - The image's size comes from its resolution (JFIF / EXIF / pHYs density, else 72 dpi).
+   - **Downsampling:** an image with more than the maximum resolution on its page is resampled down to it. The default is 72 dpi, to keep files small; the caller sets it (`AppendOptions::max_image_dpi`, `None` = never resample). JPEGs that need it are decoded and re-encoded.
+   - **EXIF orientation:** honoured, through the placement matrix (the JPEG data stays as is).
+   - **JPEG codecs, by the same rule as PNG:**
+     - decoding: `zune-jpeg` 0.5 (MIT/Apache-2.0/Zlib; the `image` crate's decoder; `forbid(unsafe_code)` with its default `x86`/`neon` SIMD features off, which is how pdfrs uses it; Rust 1.75), approved with miniz_oxide;
+     - encoding: written in pdfrs from ITU-T T.81 (baseline, Annex K tables). `jpeg-encoder`, the mainstream crate, needs Rust 1.87 (pdfrs: 1.85), and part of it is under the IJG license, which asks for a notice.
 6. **Signed and certified documents:** certified documents refused (any P); appending after approval signatures allowed; check pyHanko, iText and DSS. Agreed.
-7. **PDF/A, PDF/UA:** imported PDF pages refused unless the caller opts in. Agreed. **Open:** how images are handled in tagged / PDF/UA documents (tagged `/Figure` with `/Alt`, or `/Artifact`).
+7. **PDF/A, PDF/UA:** imported PDF pages refused unless the caller opts in. Agreed. **Images in tagged documents (maintainer, 2026-12-04):**
+   - untagged documents: nothing is added;
+   - tagged or PDF/UA documents: the image is marked `/Artifact` by default, or becomes a `/Figure` structure element with `/Alt` when the caller gives alternative text.
 8. **Page tree:** new pages under the root `/Pages` (or one new intermediate node), `/Count` updated, the rest untouched. Agreed.
 9. **Size limits:** caps on copied objects, image dimensions and decoded PNG size. Agreed.
 10. **Shared writer (maintainer, 2026-12-04):** every classic cross-reference section that `IncrementalUpdate` writes starts with the `0 1` / `0000000000 65535 f` subsection. pypdf (strict) warned "Xref table not zero-indexed" on every incremental update with a classic table, including those from signing and form editing. Done (see step 2).
@@ -223,6 +233,99 @@ The maintainer agreed to the proposals above on 2026-12-04. Where a proposal off
   - validators on documents appended after a signature (decision 6, step 5);
   - images (steps 3–4).
 
+### Steps 3–4: JPEG and PNG images, tagging (2026-12-04, done)
+
+- **API:**
+  - `Source::image(&[u8])` takes the file's bytes. The format is recognised from the signature: PNG, else JPEG (`FF D8`), else `InvalidInput`.
+  - `Source::with_alt_text(text)` is for image sources only; on other sources it is `InvalidInput`.
+  - New options:
+    - `AppendOptions::max_image_dpi: Option<u32>` (default `Some(72)`, `None` = never resample) and `with_max_image_dpi`;
+    - `AppendOptions::jpeg_quality: u8` (default 85, 1–100) and `with_jpeg_quality`, for re-encoded JPEGs.
+    - Out-of-range values (`Some(0)`, quality 0 or above 100) are `InvalidInput`.
+  - Every source is checked (headers read) before anything is written.
+- **Module layout:**
+  - `src/append/image.rs`: page layout, orientation matrix, XObjects, tagging.
+  - New crate-internal `src/image/` (built with `sign` or `append`):
+    - `jpeg.rs`: header reader, `JpegImage` (moved from `sign/appearance.rs`, decision 4), `xobject`, `decode` (`append` only, through zune-jpeg);
+    - `exif.rs`: EXIF orientation and resolution (TIFF IFD0, both byte orders, bounded reads);
+    - `png.rs`: own PNG reader and decoder (all colour types and depths, Adam7, `tRNS`, `pHYs`, CRCs not checked, inflate through pdfrs's own `filters::flate`);
+    - `resample.rs`: area-average downsampling, one output row at a time;
+    - `encode.rs`: own baseline JPEG encoder (T.81, Annex K tables, 4:2:0 for colour) and Flate + PNG predictors through miniz_oxide.
+- **Page:**
+  - The image's size at its resolution (JFIF / EXIF / `pHYs`, else 72 dpi), bounded to A4 turned like the image (decision 5), proportions kept.
+  - A page side is never below 3 pt: tiny images are scaled up when they fit, else centered.
+  - `/MediaBox`, `/Resources << /XObject << /Im0 >> >>` and one content stream `q a b c d e f cm /Im0 Do Q`.
+  - **EXIF orientations 1–8:** the matrix turns or mirrors the unit square, and the JPEG data is untouched.
+- **Image data:**
+  - **JPEG, not resampled:** passed through (`DCTDecode`).
+    - Gray, RGB and CMYK are supported.
+    - A CMYK JPEG with an Adobe APP14 marker gets `/Decode [1 0 1 0 1 0 1 0]`, because Adobe writes inverted values. This is the rule signing already used, kept as is.
+    - Only 8-bit frames C0–C2 are accepted (DCTDecode); lossless, arithmetic-coded and 12-bit JPEGs are `InvalidInput`.
+  - **JPEG, resampled:**
+    - decoded by zune-jpeg, downsampled, and encoded as baseline gray or RGB at `jpeg_quality`;
+    - CMYK becomes RGB with the naive conversion, following the same Adobe-marker rule as the passthrough.
+  - **PNG passthrough** (gray, RGB or palette, at most 8 bits, not interlaced, no `tRNS`, no alpha):
+    - the concatenated `IDAT` data becomes `FlateDecode` with `/Predictor 15`;
+    - palettes become `/Indexed`.
+  - **Other PNGs, or resampled ones:**
+    - decoded, then compressed again with miniz_oxide;
+    - 16-bit samples become 8-bit;
+    - alpha and `tRNS` become an `/SMask`, which raises the catalog `/Version` to 1.4 when the document is older.
+  - **Limits:** decoded sizes are bounded by `ParseOptions::max_decoded_stream_size`, checked before allocating (`LimitExceeded`).
+- **Tagging (decision 7):**
+  - **Untagged documents:** the image alone.
+  - **Tagged documents** (a structure tree, `/MarkInfo /Marked true`, or a PDF/UA declaration): the image is wrapped in `/Artifact BMC … EMC`.
+  - **With alternative text and a structure tree:**
+    - a `/Figure` element with `/Alt` goes under the document element (or the root), through `tagged::Structure`, the code that adds widget `/Form` elements;
+    - the content is `/Figure <</MCID 0>> BDC … EMC`;
+    - the page gets `/StructParents`, and the parent tree an entry `[figure]`.
+  - A marked document without a structure tree gets artifacts even with alternative text.
+- **Tests:**
+  - **Unit tests:**
+    - JPEG headers and densities;
+    - EXIF;
+    - PNG: every colour type and depth, Adam7, `tRNS`, limits;
+    - resampling;
+    - JPEG encoding: a round trip through zune above 34 dB;
+    - Flate round trip;
+    - layout and orientation matrices;
+    - CMYK decoding following the Adobe marker (the fixture with and without APP14).
+  - **`tests/append.rs`, 9 new tests (32 in all):**
+    - JPEG passthrough;
+    - page sizes from the resolution, bounded to A4;
+    - the EXIF orientations;
+    - downsampling (JPEG and PNG; `None` keeps the image whole);
+    - the PNG kinds;
+    - `/SMask` and the version raise;
+    - tagged documents (artifact, figure with `/Alt` and the parent tree, untagged documents untouched);
+    - refusals;
+    - the progressive and CMYK fixtures.
+  - **`write_samples`:** with `PDFRS_APPEND_IMAGES=<dir>`, it writes `image_<stem>_72.pdf` and `image_<stem>_full.pdf` for every JPEG/PNG there, and `image_tagged.pdf`.
+  - **Fixtures:** `tests/data/images/` holds three small synthetic JPEGs written by MuPDF (progressive RGB, gray and Adobe CMYK), so the tests use an encoder other than pdfrs's own. They are described in the folder's `README.md`.
+  - **Robustness:** `damaged_images` appends every mutation of the fixtures (and of one with EXIF, and of the PNG kinds) with three resolution settings. It never panics, and every result parses without repair.
+  - `tests/api.rs::append_api`: extended.
+- **Checks (2026-12-04):**
+  - `cargo test --all-features` in WSL: all green, the corpus (14 private documents) included, with no re-blessing.
+  - The library tests also pass with `append` alone.
+  - Clippy `--all-targets` is clean with all features, default and none, and with `append` alone; lib-only clippy is clean with `sign`, `form`, and `append,form`.
+  - `cargo doc` with `-D warnings` is clean.
+- **External checks (2026-12-04, MuPDF 1.28.6 and pypdf 7.2.0):**
+  - **Test images:** synthetic, written by MuPDF: JPEG in EXIF orientations 1–8, gray, CMYK, and 1200×900 at 300 dpi (RGB and CMYK); PNG in RGB, RGBA, interlaced RGBA, palette, gray 16-bit, and 1200×900 at 300 dpi.
+  - Each picture was appended at 72 dpi and at full resolution, then MuPDF rendered the page at the image's size.
+  - **Results:**
+    - every render matches the upright picture (PSNR 52–99 dB, palette 29.7 dB from its quantised colours, downsampled 38–59 dB);
+    - CMYK matches MuPDF's own rendering of the JPEG file exactly (99 dB);
+    - downsampled CMYK is at 24.8 dB, because pdfrs converts to RGB naively while MuPDF renders DeviceCMYK through ICC profiles;
+    - no repairs and no warnings;
+    - pypdf strict reads every file with no warnings.
+  - **CMYK without an Adobe marker:** readers disagree. MuPDF's image loader inverts every CMYK JPEG, while Pillow inverts only with the marker. pdfrs takes the literal reading: plain values. Such files are rare, because libjpeg writes the marker for CMYK by default.
+  - **veraPDF 1.30.4, PDF/UA-1** (`image_tagged.pdf`: an artifact page and a figure page on the tagged test form): no new failure when the document has a catalog `/Lang`. Without one, the figure's `/Alt` adds 7.2-22, "natural language of Alt cannot be determined"; the base already fails 7.2-34 for the same missing `/Lang`.
+- **Not done:**
+  - other formats (TIFF, GIF, BMP, WebP);
+  - ICC profiles (`iCCP`, APP2) and PNG gamma, which are ignored;
+  - a language for the alternative text (`/Lang` on the figure);
+  - PDF/A targets (an output intent compatible with the image's colour space; step 5).
+
 ## Shared files touched
 
 Every change outside this feature's own module(s), so the main session can merge predictably (`Cargo.toml`, `src/lib.rs`, `src/error.rs`, `tests/api.rs`, `tests/common/mod.rs`, anything in `sign/`, `write/`, `appearance/`, `filters/`):
@@ -236,6 +339,28 @@ Every change outside this feature's own module(s), so the main session can merge
 - `tests/api.rs`: `append_api` (`#[cfg(feature = "append")]`).
 - `tests/robustness.rs`: in `exercise`, a blank page and the document appended to itself in every mode; a new `annotated` seed (`#[cfg(feature = "append")]` for the exercise).
 - `tests/corpus.rs`: `corpus_documents_get_a_blank_page` and `corpus_documents_get_imported_pages` (`#[cfg(feature = "append")]`).
+- **Steps 3–4 (images):**
+  - **`Cargo.toml` and `Cargo.lock`:**
+    - `append = ["dep:miniz_oxide", "dep:zune-jpeg"]`;
+    - optional dependencies `miniz_oxide` 0.8 (`default-features = false`, `with-alloc`) and `zune-jpeg` 0.5 (`default-features = false`; that keeps its `forbid(unsafe_code)`), both approved by the maintainer on 2026-12-04.
+  - **`src/lib.rs`:**
+    - new crate-internal `mod image`, built with `sign` or `append`;
+    - `mod tagged` is also built with `append`, with `allow(dead_code)` when neither `sign` nor `form` is on.
+  - **`src/sign/appearance.rs` and `src/sign/mod.rs`** (moving code, approved with decision 4):
+    - `JpegImage` and its test moved to `src/image/jpeg.rs`;
+    - `sign::JpegImage` stays as a re-export with the same public API (`from_bytes`); signing reads the size through crate-internal `width()`/`height()`.
+    - Signing output is unchanged: the XObject is built by the same code.
+  - **`src/appearance/mod.rs`:**
+    - `pdfa` is always built (with `allow(dead_code)` without `sign`/`form`), because append reads the PDF/UA declaration;
+    - `key()` is no longer gated.
+  - **`src/tagged.rs`:**
+    - `added()` now goes through a new `add_element(doc, update, element, entry)`, and widget output is identical (the form and signing tagged tests pass unchanged);
+    - new `added_figure(doc, update, page, alt)` (`#[cfg(feature = "append")]`).
+  - **`src/write/mod.rs`:** `IncrementalUpdate::pending` is also built with `append`.
+  - **Tests:**
+    - `tests/api.rs::append_api`: `Source::image`, `with_alt_text`, `max_image_dpi`, `jpeg_quality`;
+    - `tests/robustness.rs`: `damaged_images`;
+    - new `tests/data/images/` (three JPEG fixtures and a `README.md`).
 
 ## Proposed text for CLAUDE.md and README.md
 
@@ -262,11 +387,36 @@ Written here when the work is ready to merge; the main session folds it in.
 - [ ] Appending pages, PDFs and images at the end of a document, as a new revision (branch `append`, `APPEND.md`; ISO file attachments are not part of it).
   - [x] Steps 1–2 (PR): blank pages; pages of other PDFs (`Source::document`, `Source::pages`) with three annotation modes (maintainer, 2026-12-04): `Keep` (default: annotations and form fields keep working, links relinked to the copies, fields joining the target's AcroForm, renamed `name_2`... on conflict, signed signatures copied unsigned), `Flatten` (stored appearances drawn into the content) and `Remove`. Certified targets refused. Checked on the corpus (prefix, no repair, existing text unchanged, imported pages extract like their source); MuPDF renders imported pages pixel-identical to their source; pypdf strict reads every output without warnings.
   - [x] Shared writer: classic xref sections start with the `0 1` free-list head (pypdf strict warned on every classic-table update); pyHanko, iText and DSS verdicts unchanged (A/B on the signing and form samples).
-  - [ ] Images (JPEG, PNG), PDF/A and PDF/UA targets, tagged targets, validators after signatures.
+  - [x] Steps 3–4: JPEG and PNG images as pages (`Source::image`).
+    - **Page:** the image's size at its resolution, bounded to A4 turned like the image; EXIF orientation honoured.
+    - **Resolution:** images finer than `max_image_dpi` (default 72) are downsampled. JPEGs are re-encoded by pdfrs's own baseline encoder; PNGs are compressed again with miniz_oxide.
+    - **Otherwise passed through:** JPEG as `DCTDecode`; plain PNGs with `/Predictor 15`.
+    - **Transparency:** alpha becomes an `/SMask`, which raises the version to 1.4.
+    - **Tagged targets:** `/Artifact`, or a `/Figure` with `/Alt` when the caller gives alternative text.
+    - **Dependencies:** zune-jpeg 0.5 and miniz_oxide 0.8, both optional, enabled by `append`, approved 2026-12-04.
+    - **Checked:** MuPDF renders match the upright pictures; pypdf strict reads them without warnings; veraPDF PDF/UA-1 finds no new failure.
+  - [ ] PDF/A and PDF/UA targets for imported pages, tagged imported content, validators after signatures.
 ```
+
+**CLAUDE.md, Architecture tree:** in the `append/` entry, after `catalog.rs: ...`, add `image.rs: image pages (size from the resolution bounded to A4, EXIF orientation, downsampling, /Artifact or /Figure in tagged targets)`, and `Source (document, pages, blank, image)`. New entry after `appearance/`:
+
+```text
+├── image/            (feature `sign` or `append`, crate-internal) jpeg.rs: JPEG header reader (SOF, JFIF/EXIF
+│                     density, Adobe marker), JpegImage (re-exported as sign::JpegImage), DCTDecode XObject,
+│                     decoding through zune-jpeg (append); exif.rs: orientation + resolution; png.rs (append):
+│                     own PNG reader/decoder (all colour types, Adam7, tRNS, pHYs) and passthrough XObjects;
+│                     resample.rs: area-average downsampling; encode.rs: own baseline JPEG encoder (T.81 Annex K)
+│                     and Flate + PNG predictors through miniz_oxide
+```
+
+**CLAUDE.md, `tagged.rs` entry:** "(feature `sign`, `form` or `append`, crate-internal) ... shared by form editing, signing and appended image pages (`/Figure` with `/Alt`)".
+
+**CLAUDE.md, project paragraph:** the dependency exception gains image codecs: "External crates are acceptable only for specialised domains (cryptography for encryption and signing; JPEG decoding and deflate compression for appended images, feature `append`)."
 
 **README.md, features list:**
 
 ```markdown
-- **Appending pages** (feature `append`): pages of other PDFs, whole PDFs and blank pages at the end of a document, as an incremental update that keeps existing signatures valid. Annotations and form fields of imported pages are kept working (links relinked, fields merged into the AcroForm), flattened into the page, or removed.
+- **Appending pages** (feature `append`): pages of other PDFs, whole PDFs, JPEG and PNG images and blank pages at the end of a document, as an incremental update that keeps existing signatures valid. Annotations and form fields of imported pages are kept working (links relinked, fields merged into the AcroForm), flattened into the page, or removed. Images get a page of their size (bounded to A4, EXIF orientation honoured), are downsampled to 72 dpi by default, and are tagged as artifacts or figures with alternative text in tagged documents.
 ```
+
+**README.md, dependencies / licenses:** `zune-jpeg` (MIT/Apache-2.0/Zlib) and `miniz_oxide` (MIT/Zlib/Apache-2.0), optional, only with `append`.

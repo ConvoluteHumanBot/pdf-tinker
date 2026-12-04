@@ -476,15 +476,27 @@ fn append_api() {
     use pdfrs::append::{self, Annotations, AppendOptions, Source};
     type Op = fn(&Document<'_>, &[Source<'_, '_>], &AppendOptions) -> pdfrs::Result<Vec<u8>>;
     let _: [Op; 2] = [append::append, append::append_appended];
-    let _ = |doc: &Document<'_>| {
-        let _: [Source<'_, '_>; 3] = [
+    let _ = |doc: &Document<'_>, image: &[u8]| {
+        let _: [Source<'_, '_>; 5] = [
             Source::blank(595.0, 842.0),
             Source::document(doc),
             Source::pages(doc, [0, 2]),
+            Source::image(image),
+            Source::image(image).with_alt_text("alt"),
         ];
     };
-    let options = AppendOptions::default().with_annotations(Annotations::Flatten);
-    let _: Annotations = options.annotations;
+    let options = AppendOptions::default()
+        .with_annotations(Annotations::Flatten)
+        .with_max_image_dpi(Some(150))
+        .with_jpeg_quality(90);
+    let _: (Annotations, Option<u32>, u8) = (options.annotations, options.max_image_dpi, options.jpeg_quality);
+    assert_eq!(
+        (
+            AppendOptions::default().max_image_dpi,
+            AppendOptions::default().jpeg_quality
+        ),
+        (Some(72), 85)
+    );
     let _ = [Annotations::Keep, Annotations::Remove, Annotations::default()];
 }
 

@@ -26,9 +26,10 @@ text = []
 sign = []
 # Form filling strategy (AcroForm reading and filling, incremental updates).
 form = []
-# Appending pages (blank pages; later pages of other PDFs and images) at the
-# end of a document, as an incremental update.
-append = []
+# Appending pages (blank pages, pages of other PDFs, JPEG and PNG images) at
+# the end of a document, as an incremental update. The image codecs are
+# external, pure-Rust crates without unsafe code (see [dependencies]).
+append = ["dep:miniz_oxide", "dep:zune-jpeg"]
 # Cryptographic backend for signing: CMS/PAdES signatures, verification,
 # timestamps, LTV. Pure Rust (RustCrypto), no C toolchain needed.
 pades = [
@@ -57,7 +58,8 @@ pkcs11 = ["pades", "dep:cryptoki"]
 [dependencies]
 # The PDF core is intentionally dependency-free. External crates are reserved
 # for specialised domains: the optional cryptographic backend below (pure-Rust
-# RustCrypto crates, enabled by the `pades` feature) and PKCS#11 (`pkcs11`).
+# RustCrypto crates, enabled by the `pades` feature), PKCS#11 (`pkcs11`) and
+# image codecs (`append`).
 cmpv2 = { version = "0.2", optional = true }
 cryptoki = { version = "0.10", optional = true }
 cms = { version = "0.2.3", optional = true }
@@ -75,6 +77,12 @@ spki = { version = "0.7", optional = true }
 x509-cert = { version = "0.2.5", optional = true }
 x509-ocsp = { version = "0.2.1", optional = true }
 x509-tsp = { version = "0.1", optional = true }
+# Image codecs for appending images (feature `append`), both
+# `#![forbid(unsafe_code)]` as used here: deflate compression of re-encoded
+# PNG data (reading uses pdfrs's own inflater), and JPEG decoding when an
+# image is downsampled (its SIMD features, which use unsafe code, are off).
+miniz_oxide = { version = "0.8", optional = true, default-features = false, features = ["with-alloc"] }
+zune-jpeg = { version = "0.5", optional = true, default-features = false }
 
 [dev-dependencies]
 # Reference zlib implementation: used only by tests to produce compressed

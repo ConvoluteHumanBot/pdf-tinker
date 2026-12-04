@@ -329,6 +329,42 @@ fn write_samples() {
             .enumerate()
             .map(|(i, p)| (format!("corpus{i:02}"), std::fs::read(p).unwrap())),
     );
+    // Images: every file of the folder named by `PDFRS_APPEND_IMAGES` after
+    // two pages, with the default maximum resolution (`_72`) and whole
+    // (`_full`), plus one as a figure in a tagged document.
+    if let Some(images) = std::env::var_os("PDFRS_APPEND_IMAGES") {
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(images)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|e| ["jpg", "jpeg", "png"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+            })
+            .collect();
+        files.sort();
+        let base = two_pages().build();
+        for path in &files {
+            let stem = path.file_stem().unwrap().to_string_lossy();
+            let data = std::fs::read(path).unwrap();
+            for (suffix, dpi) in [("72", Some(72)), ("full", None)] {
+                let options = AppendOptions::default().with_max_image_dpi(dpi);
+                match append_images(&base, &[Source::image(&data)], &options) {
+                    Ok(updated) => std::fs::write(dir.join(format!("image_{stem}_{suffix}.pdf")), updated).unwrap(),
+                    Err(e) => eprintln!("image {stem} ({suffix}): {e}"),
+                }
+            }
+        }
+        if let Some(path) = files.first() {
+            let data = std::fs::read(path).unwrap();
+            let sources = [
+                Source::image(&data),
+                Source::image(&data).with_alt_text("A test picture"),
+            ];
+            let updated = append_to(&tagged_form(true), &sources).unwrap();
+            std::fs::write(dir.join("image_tagged.pdf"), updated).unwrap();
+        }
+    }
+
     let target = two_pages().build();
     for (name, source_bytes) in &imports {
         let Ok(source) = Document::parse(source_bytes) else {
@@ -1008,4 +1044,444 @@ fn the_version_rises_to_the_sources() {
         !rewrites(&updated[base.len()..], 1),
         "already 1.7: the catalog is unchanged"
     );
+}
+
+// ------------------------------------------------------------------ images
+
+/// A JPEG made of headers only (no image data): `w` × `h`, `components`,
+/// with the segments `extra` (marker, body) before the frame header. Enough
+/// for an image that goes in as it is.
+fn jpeg_header(w: u16, h: u16, components: u8, extra: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut d = vec![0xFF, 0xD8];
+    for (marker, body) in extra {
+        d.extend_from_slice(&[0xFF, *marker]);
+        d.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        d.extend_from_slice(body);
+    }
+    d.extend_from_slice(&[0xFF, 0xC0, 0x00, 8 + 3 * components, 8]);
+    d.extend_from_slice(&h.to_be_bytes());
+    d.extend_from_slice(&w.to_be_bytes());
+    d.push(components);
+    for i in 0..components {
+        d.extend_from_slice(&[i + 1, 0x11, 0]);
+    }
+    d.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9]);
+    d
+}
+
+/// A JFIF APP0 body with a density in dots per inch.
+fn jfif(dpi: u16) -> (u8, Vec<u8>) {
+    let mut body = b"JFIF\0\x01\x01\x01".to_vec();
+    body.extend_from_slice(&dpi.to_be_bytes());
+    body.extend_from_slice(&dpi.to_be_bytes());
+    body.extend_from_slice(&[0, 0]);
+    (0xE0, body)
+}
+
+/// An EXIF APP1 body holding only an orientation (big-endian TIFF).
+fn exif(orientation: u16) -> (u8, Vec<u8>) {
+    let mut body = b"Exif\0\0MM\0\x2A\0\0\0\x08\0\x01".to_vec();
+    body.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1]);
+    body.extend_from_slice(&orientation.to_be_bytes());
+    body.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    (0xE1, body)
+}
+
+/// A real, decodable baseline JPEG: `w` × `h` gray pixels, all 128 (every
+/// coefficient zero), with one-code Huffman tables (DC category 0 and AC
+/// end-of-block are both coded `0`), and the segments `extra` first.
+fn gray_jpeg(w: u16, h: u16, extra: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut d = vec![0xFF, 0xD8];
+    let mut segment = |marker: u8, body: &[u8]| {
+        d.extend_from_slice(&[0xFF, marker]);
+        d.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        d.extend_from_slice(body);
+    };
+    for (marker, body) in extra {
+        segment(*marker, body);
+    }
+    let mut dqt = vec![0];
+    dqt.extend_from_slice(&[1; 64]);
+    segment(0xDB, &dqt);
+    let mut sof = vec![8];
+    sof.extend_from_slice(&h.to_be_bytes());
+    sof.extend_from_slice(&w.to_be_bytes());
+    sof.extend_from_slice(&[1, 1, 0x11, 0]);
+    segment(0xC0, &sof);
+    let mut dht = Vec::new();
+    for class in [0x00, 0x10] {
+        dht.push(class);
+        dht.push(1); // One code of length 1...
+        dht.extend_from_slice(&[0; 15]);
+        dht.push(0); // ...for symbol 0.
+    }
+    segment(0xC4, &dht);
+    segment(0xDA, &[1, 1, 0x00, 0, 63, 0]);
+    let blocks = usize::from(w).div_ceil(8) * usize::from(h).div_ceil(8);
+    let bits = blocks * 2;
+    d.extend(std::iter::repeat_n(0u8, bits / 8));
+    if bits % 8 != 0 {
+        d.push(0xFF >> (bits % 8)); // Padded with 1 bits.
+    }
+    d.extend_from_slice(&[0xFF, 0xD9]);
+    d
+}
+
+/// A PNG file from filtered scanlines (`raw`), with extra chunks.
+fn png(w: u32, h: u32, depth: u8, color: u8, raw: &[u8], extra: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], body: &[u8]| {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&[0; 4]);
+    };
+    let mut ihdr = w.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[depth, color, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    for (kind, body) in extra {
+        chunk(kind, body);
+    }
+    chunk(b"IDAT", &zlib(raw));
+    chunk(b"IEND", &[]);
+    out
+}
+
+/// `w` × `h` RGB pixels (a gradient) as unfiltered PNG scanlines.
+fn rgb_rows(w: u32, h: u32) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for y in 0..h {
+        raw.push(0);
+        for x in 0..w {
+            raw.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, 90]);
+        }
+    }
+    raw
+}
+
+/// A `pHYs` chunk for `dpi`.
+fn phys(dpi: f64) -> (&'static [u8; 4], Vec<u8>) {
+    let ppm = (dpi / 0.0254).round() as u32;
+    let mut body = ppm.to_be_bytes().to_vec();
+    body.extend_from_slice(&ppm.to_be_bytes());
+    body.push(1);
+    (b"pHYs", body)
+}
+
+fn append_images(pdf: &[u8], sources: &[Source<'_, '_>], options: &AppendOptions) -> pdfrs::Result<Vec<u8>> {
+    append::append(&Document::parse(pdf).unwrap(), sources, options)
+}
+
+/// The image XObject `/Im0` of page `page` and its content stream.
+fn image_of<'a>(doc: &Document<'a>, page: usize) -> (pdfrs::Stream<'a>, String) {
+    let p = doc.page(page).unwrap();
+    let xobjects = doc
+        .resolve_dict(p.resources().unwrap().get("XObject").unwrap())
+        .unwrap();
+    let Object::Stream(image) = doc.deref(xobjects.get("Im0").unwrap()).unwrap() else {
+        panic!("/Im0 is a stream")
+    };
+    // `page_content` ends each content stream with a line break of its own.
+    let mut content = String::from_utf8(doc.page_content(&p).unwrap()).unwrap();
+    content.pop();
+    (image, content)
+}
+
+#[test]
+fn jpeg_images_go_in_as_they_are() {
+    for compressed in [false, true] {
+        let base = build(&two_pages(), compressed);
+        let jpeg = jpeg_header(600, 400, 3, &[]);
+        let updated = append_to(&base, &[Source::image(&jpeg)]).unwrap();
+        check_appended(&base, &updated, 1);
+        let doc = Document::parse(&updated).unwrap();
+        // 72 dpi (no density): one point per pixel.
+        assert_eq!(doc.page(2).unwrap().media_box(), Rect::new(0.0, 0.0, 600.0, 400.0));
+        let (image, content) = image_of(&doc, 2);
+        assert_eq!(image.dict.get_name("Filter"), Some(&b"DCTDecode"[..]));
+        assert_eq!(image.dict.get_name("ColorSpace"), Some(&b"DeviceRGB"[..]));
+        assert_eq!(
+            (image.dict.get_i64("Width"), image.dict.get_i64("Height")),
+            (Some(600), Some(400))
+        );
+        assert_eq!(image.raw_data(), &jpeg[..], "the JPEG data untouched");
+        assert_eq!(content, "q 600 0 0 400 0 0 cm /Im0 Do Q\n");
+    }
+}
+
+#[test]
+fn image_pages_follow_the_resolution_bounded_to_a4() {
+    let base = two_pages().build();
+    let keep = AppendOptions::default().with_max_image_dpi(None);
+    // An A4 scan at 300 dpi: an A4 page.
+    let scan = jpeg_header(2480, 3508, 1, &[jfif(300)]);
+    // A large landscape photo without resolution: bounded to A4 landscape,
+    // its 4:3 proportions kept.
+    let photo = jpeg_header(4000, 3000, 3, &[]);
+    // A small image at 144 dpi: half its pixel size.
+    let small = jpeg_header(100, 50, 3, &[jfif(144)]);
+    let sources = [Source::image(&scan), Source::image(&photo), Source::image(&small)];
+    let updated = append_images(&base, &sources, &keep).unwrap();
+    check_appended(&base, &updated, 3);
+    let doc = Document::parse(&updated).unwrap();
+    let scan_box = doc.page(2).unwrap().media_box();
+    assert!((scan_box.width() - 595.2).abs() < 0.1 && (scan_box.height() - A4.1).abs() < 0.01);
+    let photo_box = doc.page(3).unwrap().media_box();
+    assert!((photo_box.height() - A4.0).abs() < 0.01, "{photo_box:?}");
+    assert!((photo_box.width() / photo_box.height() - 4.0 / 3.0).abs() < 0.001);
+    assert_eq!(doc.page(4).unwrap().media_box(), Rect::new(0.0, 0.0, 50.0, 25.0));
+}
+
+#[test]
+fn exif_orientation_turns_the_image_upright() {
+    let base = two_pages().build();
+    // Stored 600 × 400, shown turned 90° clockwise: a 400 × 600 page.
+    let cases = [
+        (1, "600 0 0 400 0 0", (600.0, 400.0)),
+        (3, "-600 0 0 -400 600 400", (600.0, 400.0)),
+        (6, "0 -600 400 0 0 600", (400.0, 600.0)),
+        (8, "0 600 -400 0 400 0", (400.0, 600.0)),
+    ];
+    for (orientation, matrix, (w, h)) in cases {
+        let jpeg = jpeg_header(600, 400, 3, &[exif(orientation)]);
+        let updated = append_to(&base, &[Source::image(&jpeg)]).unwrap();
+        let doc = Document::parse(&updated).unwrap();
+        assert_eq!(
+            doc.page(2).unwrap().media_box(),
+            Rect::new(0.0, 0.0, w, h),
+            "{orientation}"
+        );
+        let (_, content) = image_of(&doc, 2);
+        assert_eq!(content, format!("q {matrix} cm /Im0 Do Q\n"), "{orientation}");
+    }
+}
+
+#[test]
+fn fine_images_are_downsampled() {
+    let base = two_pages().build();
+    // 1600 × 1200 at 300 dpi: a 384 × 288 pt page.
+    let jpeg = gray_jpeg(1600, 1200, &[jfif(300)]);
+    for (dpi, size) in [(Some(72), (384, 288)), (Some(150), (800, 600)), (None, (1600, 1200))] {
+        let options = AppendOptions::default().with_max_image_dpi(dpi);
+        let updated = append_images(&base, &[Source::image(&jpeg)], &options).unwrap();
+        check_appended(&base, &updated, 1);
+        let doc = Document::parse(&updated).unwrap();
+        assert_eq!(doc.page(2).unwrap().media_box(), Rect::new(0.0, 0.0, 384.0, 288.0));
+        let (image, _) = image_of(&doc, 2);
+        let dims = (
+            image.dict.get_i64("Width").unwrap(),
+            image.dict.get_i64("Height").unwrap(),
+        );
+        assert_eq!(dims, size, "{dpi:?}");
+        assert_eq!(image.dict.get_name("Filter"), Some(&b"DCTDecode"[..]));
+        assert_eq!(image.dict.get_name("ColorSpace"), Some(&b"DeviceGray"[..]));
+        assert!(image.raw_data().starts_with(&[0xFF, 0xD8]));
+        if dpi.is_none() {
+            assert_eq!(image.raw_data(), &jpeg[..]);
+        }
+    }
+    // A PNG at 144 dpi, 400 × 400: a page of about 200 × 200 pt (pHYs holds
+    // whole pixels per metre: 5669, 143.99 dpi), one pixel per point.
+    let png = png(400, 400, 8, 2, &rgb_rows(400, 400), &[phys(144.0)]);
+    let updated = append_to(&base, &[Source::image(&png)]).unwrap();
+    let doc = Document::parse(&updated).unwrap();
+    let side = doc.page(2).unwrap().media_box().width();
+    assert!((side - 200.0).abs() < 0.02, "{side}");
+    let pixels = side.ceil() as i64;
+    let (image, _) = image_of(&doc, 2);
+    assert_eq!(
+        (image.dict.get_i64("Width"), image.dict.get_i64("Height")),
+        (Some(pixels), Some(pixels))
+    );
+    assert_eq!(doc.decode_stream(&image).unwrap().len() as i64, pixels * pixels * 3);
+}
+
+#[test]
+fn png_images() {
+    let base = two_pages().build();
+    // RGB, 8 bits: the PNG data as it is, with the PNG predictor.
+    let raw = rgb_rows(3, 2);
+    let rgb = png(3, 2, 8, 2, &raw, &[]);
+    // Palette with a transparent entry, and 16-bit gray: decoded.
+    let palette = png(
+        3,
+        1,
+        8,
+        3,
+        &[0, 0, 1, 0],
+        &[(b"PLTE", vec![255, 0, 0, 0, 0, 255]), (b"tRNS", vec![255, 0])],
+    );
+    let gray16 = png(2, 1, 16, 0, &[0, 0xFF, 0xFF, 0x80, 0x00], &[]);
+    let sources = [Source::image(&rgb), Source::image(&palette), Source::image(&gray16)];
+    let updated = append_to(&base, &sources).unwrap();
+    check_appended(&base, &updated, 3);
+    let doc = Document::parse(&updated).unwrap();
+
+    let (image, _) = image_of(&doc, 2);
+    assert_eq!(image.dict.get_name("Filter"), Some(&b"FlateDecode"[..]));
+    let parms = doc.resolve_dict(image.dict.get("DecodeParms").unwrap()).unwrap();
+    assert_eq!(
+        (parms.get_i64("Predictor"), parms.get_i64("Colors")),
+        (Some(15), Some(3))
+    );
+    let pixels: Vec<u8> = raw.chunks(10).flat_map(|row| row[1..].to_vec()).collect();
+    assert_eq!(&doc.decode_stream(&image).unwrap()[..], &pixels[..]);
+
+    let (image, _) = image_of(&doc, 3);
+    assert_eq!(image.dict.get_name("ColorSpace"), Some(&b"DeviceRGB"[..]));
+    assert_eq!(
+        &doc.decode_stream(&image).unwrap()[..],
+        &[255, 0, 0, 0, 0, 255, 255, 0, 0]
+    );
+    let Object::Stream(mask) = doc.deref(image.dict.get("SMask").unwrap()).unwrap() else {
+        panic!("/SMask is a stream")
+    };
+    assert_eq!(mask.dict.get_name("ColorSpace"), Some(&b"DeviceGray"[..]));
+    assert_eq!(&doc.decode_stream(&mask).unwrap()[..], &[255, 0, 255]);
+
+    let (image, _) = image_of(&doc, 4);
+    assert_eq!(image.dict.get_i64("BitsPerComponent"), Some(8));
+    assert_eq!(&doc.decode_stream(&image).unwrap()[..], &[255, 128]);
+}
+
+#[test]
+fn transparency_raises_the_version_to_pdf_1_4() {
+    let mut base = two_pages().build();
+    base[..8].copy_from_slice(b"%PDF-1.3");
+    let alpha = png(1, 1, 8, 6, &[0, 1, 2, 3, 128], &[]);
+    let updated = append_to(&base, &[Source::image(&alpha)]).unwrap();
+    let doc = Document::parse(&updated).unwrap();
+    assert_eq!(doc.catalog().unwrap().get_name("Version"), Some(&b"1.4"[..]));
+    // Without transparency, the version stays.
+    let opaque = png(1, 1, 8, 2, &[0, 1, 2, 3], &[]);
+    let updated = append_to(&base, &[Source::image(&opaque)]).unwrap();
+    let doc = Document::parse(&updated).unwrap();
+    assert_eq!(doc.catalog().unwrap().get_name("Version"), None);
+}
+
+#[test]
+fn images_in_tagged_documents() {
+    let jpeg = jpeg_header(100, 100, 1, &[]);
+    // Untagged: the image alone, even with alternative text.
+    let base = two_pages().build();
+    let updated = append_to(&base, &[Source::image(&jpeg).with_alt_text("A square")]).unwrap();
+    let doc = Document::parse(&updated).unwrap();
+    assert_eq!(image_of(&doc, 2).1, "q 100 0 0 100 0 0 cm /Im0 Do Q\n");
+    assert!(doc.catalog().unwrap().get("StructTreeRoot").is_none());
+
+    // Tagged: an artifact, or a figure with alternative text.
+    let base = tagged_form(true);
+    let sources = [
+        Source::image(&jpeg),
+        Source::image(&jpeg).with_alt_text("A gray square"),
+    ];
+    let updated = append_to(&base, &sources).unwrap();
+    check_appended(&base, &updated, 2);
+    let doc = Document::parse(&updated).unwrap();
+    assert_eq!(
+        image_of(&doc, 1).1,
+        "/Artifact BMC\nq 100 0 0 100 0 0 cm /Im0 Do Q\nEMC\n"
+    );
+    assert!(doc.page(1).unwrap().dict().get("StructParents").is_none());
+    let figure_page = doc.page(2).unwrap();
+    assert_eq!(
+        image_of(&doc, 2).1,
+        "/Figure <</MCID 0>> BDC\nq 100 0 0 100 0 0 cm /Im0 Do Q\nEMC\n"
+    );
+    // The page's parent-tree entry (key 3, the next free one) holds the
+    // figure, a new last kid of the document element.
+    assert_eq!(figure_page.dict().get_i64("StructParents"), Some(3));
+    let root = doc
+        .resolve_dict(doc.catalog().unwrap().get("StructTreeRoot").unwrap())
+        .unwrap();
+    assert_eq!(root.get_i64("ParentTreeNextKey"), Some(4));
+    let entries = tree_entries(&doc, root.get("ParentTree").unwrap(), "Nums");
+    let (_, entry) = entries.iter().find(|(k, _)| k.as_i64() == Some(3)).unwrap();
+    let element_ref = doc.deref(entry).unwrap().as_array().unwrap()[0].clone();
+    let element = doc.resolve_dict(&element_ref).unwrap();
+    assert_eq!(element.get_name("S"), Some(&b"Figure"[..]));
+    assert_eq!(element.get_i64("K"), Some(0));
+    assert_eq!(element.get("Pg").unwrap().as_reference(), figure_page.id());
+    let alt = doc.deref(element.get("Alt").unwrap()).unwrap();
+    assert_eq!(alt.as_string(), Some(&b"A gray square"[..]));
+    let document = doc.resolve_dict(&Object::Reference(ObjId::new(8, 0))).unwrap();
+    let kids = doc.deref(document.get("K").unwrap()).unwrap();
+    assert_eq!(kids.as_array().unwrap().last().unwrap(), &element_ref);
+}
+
+#[test]
+fn image_refusals() {
+    let base = two_pages().build();
+    let refused = |sources: &[Source<'_, '_>], options: &AppendOptions| {
+        let err = append_images(&base, sources, options).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    };
+    let defaults = AppendOptions::default();
+    refused(&[Source::image(b"GIF89a")], &defaults);
+    refused(&[Source::image(b"\x89PNG\r\n\x1a\n")], &defaults);
+    // 12-bit and lossless JPEGs: not for PDF.
+    let mut twelve = jpeg_header(10, 10, 1, &[]);
+    twelve[6] = 12;
+    refused(&[Source::image(&twelve)], &defaults);
+    let mut lossless = jpeg_header(10, 10, 1, &[]);
+    lossless[3] = 0xC3;
+    refused(&[Source::image(&lossless)], &defaults);
+    // A header-only JPEG cannot be decoded to downsample it.
+    let big = jpeg_header(5000, 5000, 3, &[]);
+    refused(&[Source::image(&big)], &defaults);
+    // Alternative text on a page source, bad options.
+    refused(&[blank_a4().with_alt_text("x")], &defaults);
+    let jpeg = jpeg_header(10, 10, 1, &[]);
+    refused(&[Source::image(&jpeg)], &defaults.clone().with_jpeg_quality(0));
+    refused(&[Source::image(&jpeg)], &defaults.clone().with_max_image_dpi(Some(0)));
+}
+
+/// A fixture image of `tests/data/images`.
+fn fixture(name: &str) -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/images")
+        .join(name);
+    std::fs::read(path).unwrap()
+}
+
+#[test]
+fn progressive_and_cmyk_jpegs() {
+    let base = two_pages().build();
+    let (rgb, gray, cmyk) = (fixture("rgb.jpg"), fixture("gray.jpg"), fixture("cmyk.jpg"));
+    let sources = [Source::image(&rgb), Source::image(&gray), Source::image(&cmyk)];
+    // As they are (MuPDF's JFIF headers say 96 dpi: above the default
+    // maximum): Adobe CMYK keeps its inverted values through /Decode.
+    let keep = AppendOptions::default().with_max_image_dpi(None);
+    let updated = append_images(&base, &sources, &keep).unwrap();
+    check_appended(&base, &updated, 3);
+    let doc = Document::parse(&updated).unwrap();
+    let spaces = [&b"DeviceRGB"[..], b"DeviceGray", b"DeviceCMYK"];
+    for (i, (space, data)) in spaces.iter().zip([&rgb, &gray, &cmyk]).enumerate() {
+        let (image, _) = image_of(&doc, 2 + i);
+        assert_eq!(image.dict.get_name("ColorSpace"), Some(*space));
+        assert_eq!(image.raw_data(), &data[..]);
+    }
+    let (cmyk_image, _) = image_of(&doc, 4);
+    let decode = doc.deref(cmyk_image.dict.get("Decode").unwrap()).unwrap();
+    assert_eq!(decode.as_array().unwrap().len(), 8);
+
+    // Downsampled (decoded, then encoded as baseline JPEG): CMYK becomes RGB.
+    let half = AppendOptions::default().with_max_image_dpi(Some(18));
+    let updated = append_images(&base, &sources, &half).unwrap();
+    check_appended(&base, &updated, 3);
+    let doc = Document::parse(&updated).unwrap();
+    for (i, space) in [&b"DeviceRGB"[..], b"DeviceGray", b"DeviceRGB"].iter().enumerate() {
+        let (image, _) = image_of(&doc, 2 + i);
+        let page = doc.page(2 + i).unwrap().media_box();
+        let width = image.dict.get_i64("Width").unwrap() as f64;
+        assert!(
+            width < page.width() / 2.0 + 1.0,
+            "{width} pixels on {} pt",
+            page.width()
+        );
+        assert_eq!(image.dict.get_name("ColorSpace"), Some(*space));
+        assert!(image.dict.get("Decode").is_none());
+        assert_eq!(&image.raw_data()[..2], &[0xFF, 0xD8]);
+    }
 }

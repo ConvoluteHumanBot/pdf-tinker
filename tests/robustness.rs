@@ -376,3 +376,108 @@ fn pathological_content_streams() {
         exercise(&single_page(content));
     }
 }
+
+/// Damaged JPEG and PNG images, appended as pages, never panic, and what is
+/// written parses without repair: truncations and random byte changes of
+/// real JPEGs (progressive RGB, gray, Adobe CMYK, from `tests/data/images`),
+/// a JPEG with EXIF data, and PNGs of every kind, each appended as it is,
+/// downsampled (decoded and encoded again) and kept whole.
+#[cfg(feature = "append")]
+#[test]
+fn damaged_images() {
+    use pdfrs::append::{AppendOptions, Source};
+    let base = text_document(&["BT /F1 12 Tf 72 720 Td (Base) Tj ET"]).build();
+    // A small decoding limit keeps damaged dimensions cheap.
+    let doc = Document::parse_with(&base, ParseOptions::default().with_max_decoded_stream_size(1 << 22)).unwrap();
+    let options = [
+        AppendOptions::default(),
+        AppendOptions::default().with_max_image_dpi(Some(10)),
+        AppendOptions::default().with_max_image_dpi(None),
+    ];
+    let images = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/images");
+    let mut seeds: Vec<Vec<u8>> = ["rgb.jpg", "gray.jpg", "cmyk.jpg"]
+        .iter()
+        .map(|n| std::fs::read(images.join(n)).unwrap())
+        .collect();
+    // EXIF (orientation 6, 300 dpi) spliced after SOI.
+    let mut exif = b"Exif\0\0MM\0\x2A\0\0\0\x08\0\x03".to_vec();
+    exif.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0]);
+    exif.extend_from_slice(&[0x01, 0x1A, 0, 5, 0, 0, 0, 1, 0, 0, 0, 50]);
+    exif.extend_from_slice(&[0x01, 0x28, 0, 3, 0, 0, 0, 1, 0, 2, 0, 0]);
+    exif.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 0x2C, 0, 0, 0, 1]);
+    let mut with_exif = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    with_exif.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+    with_exif.extend_from_slice(&exif);
+    with_exif.extend_from_slice(&seeds[0][2..]);
+    seeds.push(with_exif);
+    let png = |w: u32, h: u32, depth: u8, color: u8, interlace: u8, raw: &[u8], extra: &[(&[u8; 4], &[u8])]| {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&[0; 4]);
+        };
+        let mut ihdr = w.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[depth, color, 0, 0, interlace]);
+        chunk(b"IHDR", &ihdr);
+        for (kind, body) in extra {
+            chunk(kind, body);
+        }
+        chunk(b"IDAT", &zlib(raw));
+        chunk(b"IEND", &[]);
+        out
+    };
+    let rgb_rows: Vec<u8> = (0..6u8)
+        .flat_map(|y| [&[y % 5][..], &[y * 40; 24][..]].concat())
+        .collect();
+    seeds.push(png(
+        8,
+        6,
+        8,
+        2,
+        0,
+        &rgb_rows,
+        &[(b"pHYs", &[0, 0, 0x2E, 0x23, 0, 0, 0x2E, 0x23, 1])],
+    ));
+    seeds.push(png(3, 3, 8, 0, 1, &[0, 1, 0, 3, 0, 7, 9, 0, 2, 0, 8, 0, 4, 5, 6], &[]));
+    let rgba16: Vec<u8> = (0..4u8).flat_map(|y| [&[4][..], &[y * 9; 32][..]].concat()).collect();
+    seeds.push(png(4, 4, 16, 6, 0, &rgba16, &[]));
+    seeds.push(png(
+        5,
+        2,
+        2,
+        3,
+        0,
+        &[0, 0b0001_1011, 0b1100_0000, 1, 0b1110_0100, 0],
+        &[
+            (b"PLTE", &[255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9]),
+            (b"tRNS", &[0, 128]),
+        ],
+    ));
+
+    let check = |data: &[u8]| {
+        for o in &options {
+            if let Ok(updated) = pdfrs::append::append(&doc, &[Source::image(data)], o) {
+                let reread = Document::parse(&updated).expect("appended output parses");
+                assert!(!reread.is_repaired(), "appended output needs no repair");
+            }
+        }
+    };
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for seed in &seeds {
+        check(seed);
+        for n in (0..seed.len()).step_by((seed.len() / 48).max(1)) {
+            check(&seed[..n]);
+        }
+        for _ in 0..250 {
+            let mut data = seed.clone();
+            for _ in 0..1 + rng.below(6) {
+                let i = rng.below(data.len());
+                data[i] = rng.next() as u8;
+            }
+            check(&data);
+        }
+    }
+}
