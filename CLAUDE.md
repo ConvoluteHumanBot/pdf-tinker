@@ -4,7 +4,7 @@ Guidance for Claude Code (and humans) working on this repository. `README.md` is
 
 ## Project in one paragraph
 
-pdfrs is a Rust PDF library built around **operation-specific parsing strategies**: each operation (text extraction now; signing, search, editing and rendering later) parses only the objects it needs. The core (lexer, parser, xref, filters, fonts, content interpreter) is written from scratch with **no runtime dependencies**. External crates are acceptable only for specialised domains (cryptography for encryption and signing). Goals, in order: correctness on real-world (often broken) files, speed, low memory use.
+pdfrs is a Rust PDF library built around **operation-specific parsing strategies**: each operation (text extraction now; signing, search, editing and rendering later) parses only the objects it needs. The core (lexer, parser, xref, filters, fonts, content interpreter) is written from scratch with **no runtime dependencies**. External crates are acceptable only for specialised domains (cryptography for encryption and signing; JPEG decoding and deflate compression for appended images, feature `append`). Goals, in order: correctness on real-world (often broken) files, speed, low memory use.
 
 ## License
 
@@ -73,13 +73,15 @@ src/
 ├── acroform.rs       (feature `sign`, `form` or `append`, crate-internal) AcroForm field-tree walk,
 │                     DocMDP/FieldMDP reading, shared by signing and form filling (append: DocMDP only)
 ├── append/           (feature `append`, not default) append::append / append_appended, Source (document,
-│                     pages, blank), AppendOptions + Annotations (Keep / Flatten / Remove): pages appended as
+│                     pages, blank, image), AppendOptions + Annotations (Keep / Flatten / Remove): pages appended as
 │                     an incremental update. tree.rs: root /Pages (/Kids, /Count, one intermediate node above
 │                     16 pages); copy.rs: Copier (lazy deep copy, new numbers, once per source; never follows
 │                     catalog/page tree/structure/signatures/annotations not imported; destinations relinked);
 │                     import.rs: imported pages (inherited attributes resolved), the annotation modes, form
 │                     fields joining the target AcroForm (renamed on conflict); catalog.rs: catalog written
-│                     once, AcroForm merge, layers (/OCProperties), /Version
+│                     once, AcroForm merge, layers (/OCProperties), /Version; image.rs: image pages (size
+│                     from the resolution bounded to A4, EXIF orientation, downsampling, /Artifact or
+│                     /Figure in tagged targets)
 ├── appearance/       (feature `sign` or `form`, crate-internal; with `append` alone only place.rs)
 │                     appearance-stream building blocks shared by signing and form filling: text.rs
 │                     (Helvetica widths, word wrap, automatic size), truetype.rs (TrueTypeFont: own sfnt
@@ -87,10 +89,17 @@ src/
 │                     embedding for PDF/A), pdfa.rs (PDF/A and PDF/UA declarations from the XMP metadata,
 │                     pdfaid:part / pdfuaid:part), place.rs (feature `form` or `append`: an appearance's
 │                     placement on the page, 12.5.5 and NoRotate, shared by form flattening and appended
-│                     pages with flattened annotations), mod.rs (rotation)
-├── tagged.rs         (feature `sign` or `form`, crate-internal) widgets in the logical structure of tagged
-│                     PDFs (structure tree load/write, new /Form elements, /Tabs /S), shared by form
-│                     editing and signing
+│                     pages with flattened annotations), mod.rs (rotation); pdfa.rs is also built with
+│                     `append` (PDF/UA declaration)
+├── image/            (feature `sign` or `append`, crate-internal) jpeg.rs: JPEG header reader (SOF, JFIF/EXIF
+│                     density, Adobe marker), JpegImage (re-exported as sign::JpegImage), DCTDecode XObject,
+│                     decoding through zune-jpeg (append); exif.rs: orientation + resolution; png.rs (append):
+│                     own PNG reader/decoder (all colour types, Adam7, tRNS, pHYs) and passthrough XObjects;
+│                     resample.rs: area-average downsampling; encode.rs: own baseline JPEG encoder (T.81 Annex K)
+│                     and Flate + PNG predictors through miniz_oxide
+├── tagged.rs         (feature `sign`, `form` or `append`, crate-internal) widgets in the logical structure of
+│                     tagged PDFs (structure tree load/write, new /Form elements, /Tabs /S), shared by form
+│                     editing, signing and appended image pages (`/Figure` with `/Alt`)
 ├── form/             (feature `form`, not default) mod.rs: public types (FormField, FieldType, FieldValue,
 │                     FieldFlags, ChoiceOption, FieldWidget) + Document::form_fields; read.rs: reading
 │                     (inherited attributes, lenient values, widget pages); fill.rs: form::fill /
@@ -300,7 +309,16 @@ Next (see the README roadmap):
 - [ ] Appending pages, PDFs and images at the end of a document, as a new revision: in progress on branch `append` (module and feature `append`), see `APPEND.md` (maintainer, 2026-12-04; ISO file attachments are not part of it).
   - [x] Steps 1–2 (PR #12): blank pages; pages of other PDFs (`Source::document`, `Source::pages`) with three annotation modes (maintainer, 2026-12-04): `Keep` (default: annotations and form fields keep working, links relinked to the copies, fields joining the target's AcroForm, renamed `name_2`... on conflict, signed signatures copied unsigned), `Flatten` (stored appearances drawn into the content) and `Remove`. Certified targets refused. Checked on the corpus (prefix, no repair, existing text unchanged, imported pages extract like their source); MuPDF renders imported pages pixel-identical to their source; pypdf strict reads every output without warnings.
   - [x] Shared writer: classic xref sections start with the `0 1` free-list head (pypdf strict warned on every classic-table update); pyHanko, iText and DSS verdicts unchanged (A/B on the signing and form samples).
-  - [ ] Images (JPEG, PNG), PDF/A and PDF/UA targets, tagged targets, validators after signatures.
+  - [x] Steps 3–4 (PR #13): JPEG and PNG images as pages (`Source::image`).
+    - **Page:** the image's size at its resolution, bounded to A4 turned like the image; EXIF orientation honoured.
+    - **Resolution:** images finer than `max_image_dpi` (default 72) are downsampled. JPEGs are re-encoded by pdfrs's own baseline encoder; PNGs are compressed again with miniz_oxide.
+    - **Otherwise passed through:** JPEG as `DCTDecode`; plain PNGs with `/Predictor 15`.
+    - **Transparency:** alpha becomes an `/SMask`, which raises the version to 1.4.
+    - **Tagged targets:** `/Artifact`, or a `/Figure` with `/Alt` when the caller gives alternative text.
+    - **Dependencies:** zune-jpeg 0.5 and miniz_oxide 0.8, both optional, enabled by `append`, approved 2026-12-04.
+    - **`JpegImage` moved** to `src/image/jpeg.rs`; `sign::JpegImage` is a re-export with the same public API (`from_bytes`, `width`, `height`; the last two had become crate-internal in the PR and were restored on merge, now locked in `tests/api.rs`).
+    - **Checked:** MuPDF renders match the upright pictures; pypdf strict reads them without warnings; veraPDF PDF/UA-1 finds no new failure.
+  - [ ] PDF/A and PDF/UA targets for imported pages, tagged imported content, validators after signatures.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 

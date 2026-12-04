@@ -108,6 +108,7 @@ cargo run --release --features pades --example verify -- file.pdf --trust roots.
 | `text` | ✅ | text extraction, location and search | none |
 | `sign` | ✅ | incremental signing structure, signature reading, appearances, certification | none |
 | `form` | | form fields: reading, filling as an incremental update, generated appearances | none |
+| `append` | | appending blank pages, pages of other PDFs and JPEG/PNG images as an incremental update | `zune-jpeg` (JPEG decoding when an image is downsampled) and `miniz_oxide` (deflate compression), both pure Rust without `unsafe` |
 | `pades` | | CMS/PAdES signing, verification, RFC 3161 timestamps, LTV | pure-Rust RustCrypto crates |
 | `pkcs11` | | signing keys on HSMs and smart cards | `cryptoki` (loads the vendor module at runtime) |
 
@@ -232,16 +233,19 @@ Feature `form`, off by default. Forms are a separate strategy: parsing a documen
 
 ### Appending pages
 
-Feature `append`, off by default, in progress. Pages of other PDFs, whole PDFs and blank pages are added at the end of a document as an incremental update, which keeps existing signatures valid. Annotations and form fields of imported pages are kept working (links relinked, fields merged into the AcroForm), flattened into the page, or removed.
+Feature `append`, off by default, in progress. Pages of other PDFs, whole PDFs, JPEG and PNG images and blank pages are added at the end of a document as an incremental update, which keeps existing signatures valid. Annotations and form fields of imported pages are kept working (links relinked, fields merged into the AcroForm), flattened into the page, or removed. Images get a page of their size (bounded to A4, EXIF orientation honoured), are downsampled to 72 dpi by default, and are tagged as artifacts or figures with alternative text in tagged documents.
 
 | Feature | Status |
 |---|---|
 | Blank pages (`Source::blank`), pages of other PDFs (`Source::document`, `Source::pages` in any order, the target itself included), through `append::append` / `append::append_appended` (the new revision alone) | ✅ |
 | Annotations (`AppendOptions::with_annotations`): `Keep` (default: links relinked to the copies, form fields joining the target's AcroForm, renamed `name_2`... on conflict, signed signatures copied unsigned), `Flatten` (stored appearances drawn into the page) or `Remove`; layers and the PDF version carried over | ✅ |
 | Documents with approval signatures: accepted, each signature keeps covering its own revision. Certified documents are refused | ✅ |
-| Images as pages (JPEG, PNG), PDF/A and PDF/UA targets, tagging imported content in tagged targets | ❌ (next steps) |
+| Images as pages (`Source::image`): JPEG (baseline and progressive; gray, RGB, CMYK) and PNG (every colour type and depth, interlaced, transparency as a soft mask). The page has the image's size at its resolution, bounded to A4 turned like the image; EXIF orientation honoured | ✅ |
+| Image resolution (`AppendOptions::with_max_image_dpi`, default 72 dpi, `None` to keep every pixel): finer images are downsampled, JPEGs re-encoded at `with_jpeg_quality` (default 85). Otherwise JPEGs are embedded as they are and plain PNGs keep their compressed data | ✅ |
+| Images in tagged documents: an artifact, or a `/Figure` with alternative text (`Source::with_alt_text`) | ✅ |
+| Other image formats (TIFF, GIF, BMP, WebP), ICC profiles, PDF/A and PDF/UA targets for imported pages, tagging imported page content | ❌ (next steps) |
 
-**External validation:** on the real-world corpus every document can be appended to itself and to the others without repair, with the existing pages' text unchanged and imported pages extracting like their source. MuPDF renders imported pages pixel-identical to their source pages, and pypdf reads every output in strict mode without warnings.
+**External validation:** on the real-world corpus every document can be appended to itself and to the others without repair, with the existing pages' text unchanged and imported pages extracting like their source. MuPDF renders imported pages pixel-identical to their source pages, and image pages match the upright pictures (JPEG passthrough identical to MuPDF's own rendering of the file). pypdf reads every output in strict mode without warnings. veraPDF (PDF/UA-1) finds no new failure on tagged documents with appended images when the document declares a language.
 
 ## Stability
 
@@ -284,7 +288,7 @@ The next milestones, roughly in order:
 3. ~~**Text location / search API.**~~ Done: `page_glyphs`, `search` / `search_page` with per-line rectangles. Text extraction and search are now **stable**; their refinements are listed under [Known limits](#known-limits-of-the-stable-components).
 4. **Encryption.** Standard security handler (RC4, AES-128/256) behind a `crypto` feature with external crypto crates.
 5. ~~**Incremental signing.**~~ Done: PAdES B-B to B-LTA, verification, timestamps, LTV, appearances, certification, PKCS#11. Efficiency work done: exact signature size, appended output without copying the original. Certificate trust validation done (caller roots, RFC 5280 paths, OCSP/CRL offline or through a pluggable fetcher, ETSI EN 319 102-1 time model). *Next:* RSASSA-PSS, PKCS#12.
-6. **Editing.** Forms are available (feature `form`: reading, filling, generated appearances, reset, PDF/A-aware fonts, hybrid XFA, flattening and field removal, adding fields, PDF/UA); push buttons and rich text come later. Appending pages is in progress (feature `append`: blank pages and pages of other PDFs done; images next). *Planned:* an owned, mutable object model and a writer (full rewrite and incremental save).
+6. **Editing.** Forms are available (feature `form`: reading, filling, generated appearances, reset, PDF/A-aware fonts, hybrid XFA, flattening and field removal, adding fields, PDF/UA); push buttons and rich text come later. Appending pages is in progress (feature `append`: blank pages, pages of other PDFs and JPEG/PNG images done; PDF/A and PDF/UA targets next). *Planned:* an owned, mutable object model and a writer (full rewrite and incremental save).
 7. **Performance work.** Memory-mapped input, benchmarks, SIMD in hot loops if profiling justifies it, parallel page extraction.
 8. **Rendering** (long term). Another `ContentSink` on top of the same interpreter.
 
@@ -340,7 +344,8 @@ src/
 ├── write/                object serialization, incremental updates
 ├── acroform.rs           field-tree walk, DocMDP/FieldMDP permissions (shared by signing and forms)
 ├── appearance/           appearance building blocks: text layout, TrueType subsetting and embedding, placement
-├── append/               append strategy: blank pages and pages of other PDFs as a new revision
+├── append/               append strategy: blank pages, pages of other PDFs and images as a new revision
+├── image/                JPEG and PNG reading, resampling, JPEG encoding (shared by signing and append)
 ├── form/                 form strategy: reading, filling, adding, flattening fields; generated appearances
 ├── tagged.rs             widgets in the logical structure of tagged PDFs (shared by signing and forms)
 └── sign/                 signing strategy (prepare/embed, Signer trait), signature reading
