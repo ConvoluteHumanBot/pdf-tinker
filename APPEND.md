@@ -181,7 +181,7 @@ The maintainer agreed to the proposals above on 2026-12-04. Where a proposal off
   - The normal appearance of each shown annotation is drawn, using the same 12.5.5 placement, NoRotate handling, `/OC` wrapping and `q`/`Q` framing as `form::flatten`. Popups and Hidden/NoView annotations are skipped. An appearance stream without `/Subtype` gets `/Subtype /Form`.
   - No annotations or fields come in.
   - **Not done:** generating missing appearances, for `/NeedAppearances` forms. It is documented: flatten the source with `form::flatten` first.
-  - The placement helpers are a copy of four small functions from `form/flatten.rs` (`placement`, `no_rotate`, `num`, `fresh_name`). `append` doesn't depend on `form`, and moving them to `appearance/` would be moving code, which needs the maintainer's OK. Candidate for sharing.
+  - **Shared with form flattening (maintainer, 2026-12-04: move the code):** `src/appearance/place.rs` holds `numbers`, `placement`, `no_rotate`, `num` and `fresh_name`, which used to be in `form/flatten.rs` (and `numbers` in `form/appearance.rs`). `form` and `append` both use it. Form output is unchanged; append now reads arrays with the form reader (finite numbers only).
 - **`Annotations::Remove`:** the pages are imported without annotations.
 - **Layers:**
   - Copied OCGs are added to the target's `/OCProperties`: `/OCGs`, then `/OFF` (or `/ON` when the base state is OFF) so each starts as in its source, then `/Order` when the target has one.
@@ -229,6 +229,8 @@ Every change outside this feature's own module(s), so the main session can merge
 
 - `Cargo.toml`: new feature `append = []` (not default); `[[test]] append` (`required-features = ["append", "sign", "text"]`).
 - `src/lib.rs`: `#[cfg(feature = "append")] pub mod append;`. `mod acroform` is also built with `append`, for the DocMDP check, with `allow(dead_code)` when neither `sign` nor `form` is on.
+- `src/lib.rs` (again): `mod appearance` is also built with `append`.
+- `src/appearance/mod.rs`, new `src/appearance/place.rs`, `src/form/flatten.rs`, `src/form/appearance.rs` (moving code, maintainer's OK 2026-12-04): the flattening placement helpers moved to `appearance::place` and are built with `form` or `append`. With `append` alone, the rest of `appearance/` is not built (`cfg` on its submodules). `form::flatten` and `form::appearance` import them from there. The unit tests moved with them.
 - `src/document.rs`: `MAX_PAGES` is `pub(crate)` (was private), so the append limit matches what the reader accepts.
 - `src/write/mod.rs` (decision 10): `write_xref_table` starts with the `0 1` free-list head subsection. This changes the bytes of every classic-table revision (signing, forms, append); validator verdicts are unchanged, as the A/B in step 2 shows. New unit test `tables_start_with_the_free_list_head`.
 - `tests/api.rs`: `append_api` (`#[cfg(feature = "append")]`).
@@ -251,6 +253,8 @@ Written here when the work is ready to merge; the main session folds it in.
 │                     fields joining the target AcroForm (renamed on conflict); catalog.rs: catalog written
 │                     once, AcroForm merge, layers (/OCProperties), /Version
 ```
+
+**CLAUDE.md, Architecture tree, `appearance/` entry:** add after `pdfa.rs (...)`: `place.rs (feature `form` or `append`: an appearance's placement on the page, 12.5.5 and NoRotate, shared by form flattening and appended pages with flattened annotations)`, and in `lib.rs`/the module gate: `appearance/` is also built with `append` (only `place.rs`).
 
 **CLAUDE.md, Status:** replace the "Appending pages…" line with:
 

@@ -10,17 +10,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::appearance::{self, Generated, Job, Shown, normal_appearance, numbers};
+use super::appearance::{self, Generated, Job, Shown, normal_appearance};
 use super::fill::{drop_xfa, key, write_acroform};
 use super::read;
 use super::structure::{Marking, Role, Structure};
 use super::{FieldFlags, FieldType, FieldValue};
 use crate::acroform::{self, Field};
 use crate::appearance::pdfa::embedded_fonts_required;
+use crate::appearance::place::{fresh_name, no_rotate, num, placement};
 use crate::appearance::truetype::TrueTypeFont;
 use crate::document::Document;
 use crate::error::{Error, Result};
-use crate::geom::Rect;
 use crate::object::{Dict, Name, ObjId, Object, Stream};
 use crate::page::Page;
 use crate::write::{IncrementalUpdate, name};
@@ -549,71 +549,6 @@ fn shown_now<'a>(doc: &Document<'a>, field: &Field<'a>, field_type: FieldType, f
     }
 }
 
-/// The matrix that draws an appearance (its `/BBox` transformed by its
-/// `/Matrix`) fitted to the widget's rectangle (ISO 32000-1 12.5.5), in
-/// page space. `None` for an empty box or rectangle.
-fn placement<'a>(doc: &Document<'a>, appearance: &Dict<'a>, rect: Rect) -> Option<[f64; 6]> {
-    let [x0, y0, x1, y1] = numbers::<4>(doc, appearance, "BBox")?;
-    let [a, b, c, d, e, f] = numbers::<6>(doc, appearance, "Matrix").unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-    let corners = [(x0, y0), (x0, y1), (x1, y0), (x1, y1)].map(|(x, y)| (a * x + c * y + e, b * x + d * y + f));
-    let box_ = Rect::new(
-        corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
-        corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
-        corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
-        corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
-    );
-    let ok = |v: f64| v.is_finite() && v > 0.0;
-    if !(ok(box_.width()) && ok(box_.height()) && ok(rect.width()) && ok(rect.height())) {
-        return None;
-    }
-    let sx = rect.width() / box_.width();
-    let sy = rect.height() / box_.height();
-    let m = [sx, 0.0, 0.0, sy, rect.x0 - sx * box_.x0, rect.y0 - sy * box_.y0];
-    m.iter().all(|v| v.is_finite()).then_some(m)
-}
-
-/// The placement `m` of a NoRotate widget on a page displayed turned by
-/// `rotation` degrees clockwise: turned back (counterclockwise) by as much
-/// about the upper-left corner of its rectangle, which stays where it is
-/// (ISO 32000-1 12.5.3), so the appearance is upright on screen.
-fn no_rotate(m: [f64; 6], rect: Rect, rotation: i32) -> [f64; 6] {
-    let (cos, sin) = match rotation {
-        90 => (0.0, 1.0),
-        180 => (-1.0, 0.0),
-        270 => (0.0, -1.0),
-        _ => return m,
-    };
-    let [a, b, c, d, e, f] = m;
-    let (px, py) = (rect.x0, rect.y1);
-    let (ex, fy) = (e - px, f - py);
-    [
-        a * cos - b * sin,
-        a * sin + b * cos,
-        c * cos - d * sin,
-        c * sin + d * cos,
-        ex * cos - fy * sin + px,
-        ex * sin + fy * cos + py,
-    ]
-}
-
-/// A number for a content stream: at most six decimals, no trailing zeros.
-fn num(v: f64) -> String {
-    let s = format!("{v:.6}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" { "0".to_owned() } else { s.to_owned() }
-}
-
-/// A resource name not used in `dict`: `prefix` and a number.
-fn fresh_name(dict: &Dict<'_>, prefix: &str, next: &mut usize) -> String {
-    loop {
-        *next += 1;
-        let candidate = format!("{prefix}{next}");
-        if !dict.contains_key(&candidate) {
-            return candidate;
-        }
-    }
-}
-
 /// The page-by-page part of the update.
 struct Pages<'g, 'a> {
     flatten: bool,
@@ -816,13 +751,5 @@ mod tests {
         assert!(covers("a.b.c", "a.b"));
         assert!(!covers("ab", "a"));
         assert!(!covers("a", "a.b"));
-    }
-
-    #[test]
-    fn numbers_for_content() {
-        assert_eq!(num(1.0), "1");
-        assert_eq!(num(-0.0000001), "0");
-        assert_eq!(num(0.5), "0.5");
-        assert_eq!(num(1.0 / 3.0), "0.333333");
     }
 }

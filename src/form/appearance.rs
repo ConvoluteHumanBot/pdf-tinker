@@ -11,6 +11,7 @@ use super::{ButtonStyle, FieldFlags, FieldType, read};
 use crate::acroform::Field;
 use crate::appearance::embed::{EmbeddedFont, embed_font};
 use crate::appearance::pdfa::Conformance;
+use crate::appearance::place::numbers;
 use crate::appearance::text::{self, Glyph, HELVETICA_METRICS, LEADING, Metrics, block_height, wrap};
 use crate::appearance::truetype::TrueTypeFont;
 use crate::appearance::{key, normalize_rotation};
@@ -1011,16 +1012,6 @@ pub(super) fn normal_appearance<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Op
         Object::Stream(stream) => Some((id, stream)),
         _ => None,
     }
-}
-
-/// Numbers of an array entry of `dict`, if it has exactly `N` finite ones.
-pub(super) fn numbers<'a, const N: usize>(doc: &Document<'a>, dict: &Dict<'a>, k: &str) -> Option<[f64; N]> {
-    let Ok(Object::Array(items)) = doc.deref(dict.get(k)?) else {
-        return None;
-    };
-    let values: Vec<f64> = items.iter().filter_map(|v| doc.deref(v).ok()?.as_f64()).collect();
-    let values: [f64; N] = values.try_into().ok()?;
-    values.iter().all(|v| v.is_finite()).then_some(values)
 }
 
 #[cfg(test)]

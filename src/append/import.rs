@@ -7,6 +7,7 @@ use super::catalog::{FormMerge, field_name, layer_is_on, version};
 use super::copy::{Copier, TopField};
 use super::tree::PageTree;
 use super::{Annotations, key, numbers};
+use crate::appearance::place::{self, fresh_name, no_rotate, num, placement};
 use crate::document::Document;
 use crate::error::Result;
 use crate::geom::Rect;
@@ -384,7 +385,7 @@ fn flattened_page<'b>(
         if flags & NOT_SHOWN != 0 {
             continue;
         }
-        let Some([x0, y0, x1, y1]) = read_numbers::<4>(doc, &dict, "Rect") else {
+        let Some([x0, y0, x1, y1]) = place::numbers::<4>(doc, &dict, "Rect") else {
             continue;
         };
         let rect = Rect::new(x0, y0, x1, y1);
@@ -471,20 +472,6 @@ fn flattened_page<'b>(
     dict
 }
 
-/// `N` numbers in the array `dict[k]`.
-fn read_numbers<'b, const N: usize>(doc: &Document<'b>, dict: &Dict<'b>, k: &str) -> Option<[f64; N]> {
-    let array = doc.deref(dict.get(k)?).ok()?;
-    let items = array.as_array()?;
-    if items.len() != N {
-        return None;
-    }
-    let mut out = [0.0; N];
-    for (o, item) in out.iter_mut().zip(items) {
-        *o = doc.deref(item).ok()?.as_f64()?;
-    }
-    Some(out)
-}
-
 /// The normal appearance stream of an annotation (`/AP /N`, the state
 /// `/AS` selects when it has several) and its object.
 fn normal_appearance<'b>(doc: &Document<'b>, annot: &Dict<'b>) -> Option<(ObjId, Stream<'b>)> {
@@ -509,93 +496,4 @@ fn normal_appearance<'b>(doc: &Document<'b>, annot: &Dict<'b>) -> Option<(ObjId,
 fn state<'b>(doc: &Document<'b>, annot: &Dict<'b>, states: &Dict<'b>) -> Option<ObjId> {
     let current = doc.deref(annot.get("AS")?).ok()?;
     states.get_bytes(current.as_name()?)?.as_reference()
-}
-
-/// The matrix that draws an appearance (its `/BBox` transformed by its
-/// `/Matrix`) fitted to the annotation's rectangle (ISO 32000-1 12.5.5), in
-/// page space. `None` for an empty box or rectangle. (The same algorithm as
-/// form flattening, `form::flatten`.)
-fn placement<'b>(doc: &Document<'b>, appearance: &Dict<'b>, rect: Rect) -> Option<[f64; 6]> {
-    let [x0, y0, x1, y1] = read_numbers::<4>(doc, appearance, "BBox")?;
-    let [a, b, c, d, e, f] = read_numbers::<6>(doc, appearance, "Matrix").unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-    let corners = [(x0, y0), (x0, y1), (x1, y0), (x1, y1)].map(|(x, y)| (a * x + c * y + e, b * x + d * y + f));
-    let bounds = Rect::new(
-        corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
-        corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
-        corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
-        corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
-    );
-    let ok = |v: f64| v.is_finite() && v > 0.0;
-    if !(ok(bounds.width()) && ok(bounds.height()) && ok(rect.width()) && ok(rect.height())) {
-        return None;
-    }
-    let sx = rect.width() / bounds.width();
-    let sy = rect.height() / bounds.height();
-    let m = [sx, 0.0, 0.0, sy, rect.x0 - sx * bounds.x0, rect.y0 - sy * bounds.y0];
-    m.iter().all(|v| v.is_finite()).then_some(m)
-}
-
-/// The placement `m` of a NoRotate annotation on a page displayed turned by
-/// `rotation` degrees clockwise: turned back by as much about the upper-left
-/// corner of its rectangle (ISO 32000-1 12.5.3), so it stays upright on
-/// screen as viewers show it.
-fn no_rotate(m: [f64; 6], rect: Rect, rotation: i32) -> [f64; 6] {
-    let (cos, sin) = match rotation {
-        90 => (0.0, 1.0),
-        180 => (-1.0, 0.0),
-        270 => (0.0, -1.0),
-        _ => return m,
-    };
-    let [a, b, c, d, e, f] = m;
-    let (px, py) = (rect.x0, rect.y1);
-    let (ex, fy) = (e - px, f - py);
-    [
-        a * cos - b * sin,
-        a * sin + b * cos,
-        c * cos - d * sin,
-        c * sin + d * cos,
-        ex * cos - fy * sin + px,
-        ex * sin + fy * cos + py,
-    ]
-}
-
-/// A number for a content stream: at most six decimals, no trailing zeros.
-fn num(v: f64) -> String {
-    let s = format!("{v:.6}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" { "0".to_owned() } else { s.to_owned() }
-}
-
-/// A resource name not used in `dict`: `prefix` and a number.
-fn fresh_name(dict: &Dict<'_>, prefix: &str, next: &mut usize) -> String {
-    loop {
-        *next += 1;
-        let candidate = format!("{prefix}{next}");
-        if !dict.contains_key(&candidate) {
-            return candidate;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn numbers_for_content() {
-        assert_eq!(num(1.0), "1");
-        assert_eq!(num(-0.0000001), "0");
-        assert_eq!(num(1.0 / 3.0), "0.333333");
-    }
-
-    #[test]
-    fn no_rotate_keeps_the_upper_left_corner() {
-        let rect = Rect::new(10.0, 20.0, 30.0, 60.0);
-        let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        assert_eq!(no_rotate(identity, rect, 0), identity);
-        let m = no_rotate(identity, rect, 90);
-        // The corner (10, 60) maps to itself.
-        let (x, y) = (m[0] * 10.0 + m[2] * 60.0 + m[4], m[1] * 10.0 + m[3] * 60.0 + m[5]);
-        assert!((x - 10.0).abs() < 1e-9 && (y - 60.0).abs() < 1e-9);
-    }
 }
