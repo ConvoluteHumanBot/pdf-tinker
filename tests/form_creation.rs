@@ -654,10 +654,10 @@ fn tagged_documents_get_structure_elements() {
     let doc = Document::parse(&out).unwrap();
     let root = dict(&doc, doc.catalog().unwrap().get("StructTreeRoot").unwrap());
     assert_eq!(root.get_i64("ParentTreeNextKey"), Some(6));
-    let tree = dict(&doc, root.get("ParentTree").unwrap());
-    let Ok(Object::Array(nums)) = doc.deref(tree.get("Nums").unwrap()) else {
-        panic!()
-    };
+    let nums: Vec<Object> = common::tree_entries(&doc, root.get("ParentTree").unwrap(), "Nums")
+        .into_iter()
+        .flat_map(|(k, v)| [k, v])
+        .collect();
     let document = dict(&doc, &Object::Reference(pdfrs::ObjId::new(8, 0)));
     let Object::Array(kids) = doc.deref(document.get("K").unwrap()).unwrap() else {
         panic!()
@@ -711,6 +711,77 @@ fn tagged_documents_get_structure_elements() {
     let doc = Document::parse(&out).unwrap();
     assert!(doc.page(0).unwrap().dict().get("Tabs").is_none());
     assert!(widgets(&doc, 0)[0].get("StructParent").is_none());
+}
+
+#[test]
+fn new_keys_go_to_the_last_leaf_of_the_parent_tree() {
+    let pdf = tagged_form_with_trees();
+    let doc = Document::parse(&pdf).unwrap();
+    let extra = NewField::text("extra", 0, rect(100.0, 400.0, 300.0, 420.0)).with_tooltip("Extra");
+    let appended = form::add_fields_appended(&doc, &[extra], &AddOptions::default()).unwrap();
+    // The last leaf (62) and the root (ParentTreeNextKey); not the other
+    // nodes, nor the ID tree.
+    for n in [7, 62] {
+        assert!(rewrites(&appended, n), "object {n}");
+    }
+    for n in [60, 61, 63, 64] {
+        assert!(!rewrites(&appended, n), "object {n}");
+    }
+    let out = [pdf, appended].concat();
+    let doc = Document::parse(&out).unwrap();
+    let leaf = dict(&doc, &Object::Reference(pdfrs::ObjId::new(62, 0)));
+    assert_eq!(
+        leaf.get("Limits"),
+        Some(&Object::Array(vec![Object::Integer(2), Object::Integer(3)]))
+    );
+    let root = dict(&doc, doc.catalog().unwrap().get("StructTreeRoot").unwrap());
+    let keys: Vec<i64> = tree_entries(&doc, root.get("ParentTree").unwrap(), "Nums")
+        .into_iter()
+        .map(|(k, _)| k.as_i64().unwrap())
+        .collect();
+    assert_eq!(keys, [0, 1, 2, 3]);
+}
+
+#[test]
+fn direct_structure_roots_become_objects() {
+    for document_element in [true, false] {
+        let pdf = tagged_form_direct_root(document_element);
+        let extra = NewField::text("extra", 0, rect(100.0, 400.0, 300.0, 420.0)).with_tooltip("Extra");
+        let out = add(&pdf, &[extra]).unwrap();
+        let doc = Document::parse(&out).unwrap();
+        let catalog = doc.catalog().unwrap();
+        let Some(&Object::Reference(root_id)) = catalog.get("StructTreeRoot") else {
+            panic!("the root is an indirect object")
+        };
+        // The catalog keeps its other entries, the AcroForm with the field.
+        assert_eq!(catalog.get_name("Type"), Some(&b"Catalog"[..]));
+        assert!(fields_of(&out).contains(&"extra".to_owned()));
+        let root = dict(&doc, &Object::Reference(root_id));
+        assert_eq!(root.get_i64("ParentTreeNextKey"), Some(4));
+        let widget = widgets(&doc, 0).pop().unwrap();
+        assert_eq!(widget.get_i64("StructParent"), Some(3));
+        let (_, at) = tree_entries(&doc, root.get("ParentTree").unwrap(), "Nums")
+            .into_iter()
+            .find(|(k, _)| k.as_i64() == Some(3))
+            .expect("the new key is mapped");
+        let element = dict(&doc, &at);
+        // Its parent: the document element, else the root, now an object.
+        let parent = element.get("P").and_then(Object::as_reference).unwrap();
+        let expected = if document_element {
+            pdfrs::ObjId::new(8, 0)
+        } else {
+            root_id
+        };
+        assert_eq!(parent, expected, "document element: {document_element}");
+        let Object::Array(kids) = doc
+            .deref(dict(&doc, &Object::Reference(parent)).get("K").unwrap())
+            .unwrap()
+        else {
+            panic!("kids")
+        };
+        assert_eq!(kids.last(), Some(&at));
+        assert_eq!(doc.page(0).unwrap().dict().get_name("Tabs"), Some(&b"S"[..]));
+    }
 }
 
 #[test]

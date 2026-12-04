@@ -1448,6 +1448,9 @@ fn pdfa_form(icc: &[u8]) -> Vec<u8> {
 ///   P = 2, then filled with generated appearances), `certified_filled_approved.pdf`
 ///   (then an approval signature), `certified_reset.pdf` (certified, then
 ///   reset), `approved_filled.pdf` (an approval signature, then filled).
+///   `certified_filled_kept_boxes.pdf`: certified, then filled, where the
+///   widgets' appearance boxes are at their rectangles' coordinates (kept
+///   by filling: same size).
 ///   `certified_filled_plain.pdf` and `certified_filled_plain_reset.pdf`
 ///   leave out the radio button and the multi-select list box. Expected:
 ///   every signature intact, valid and trusted; the plain samples rated as
@@ -1510,6 +1513,39 @@ fn write_form_samples_for_external_validation() {
     let approved = pades::sign(&Document::parse(&pdf).unwrap(), &options(), &signer).unwrap();
     let approved_filled = form::fill(&Document::parse(&approved).unwrap(), &values, &generate).unwrap();
     std::fs::write(dir.join("approved_filled.pdf"), approved_filled).unwrap();
+    // Appearance boxes at the widgets' rectangles (as some writers make
+    // them): filling keeps them (same size), so only the drawing changes.
+    let mut b = text_document(&[""]);
+    let mut widgets = Vec::new();
+    for (t, rect) in [("first", "72 700 272 720"), ("second", "72 650 272 670")] {
+        let ap = b.add_stream(&format!("/Type /XObject /Subtype /Form /BBox [{rect}]"), b"");
+        widgets.push(format!(
+            "{} 0 R",
+            b.add(&format!(
+                "<< /Type /Annot /Subtype /Widget /F 4 /P 5 0 R /FT /Tx /T ({t}) /Rect [{rect}] /AP << /N {ap} 0 R >> >>"
+            ))
+        ));
+    }
+    let widgets = widgets.join(" ");
+    b.set(
+        5,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> \
+             /Contents 4 0 R /Annots [{widgets}] >>"
+        ),
+    );
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{widgets}] /DA (/Helv 0 Tf 0 g) >> >>"),
+    );
+    let certified = pades::sign(&Document::parse(&b.build()).unwrap(), &certify, &signer).unwrap();
+    let filled = form::fill(
+        &Document::parse(&certified).unwrap(),
+        &[("first", text("Kept")), ("second", text("Box"))],
+        &generate,
+    )
+    .unwrap();
+    std::fs::write(dir.join("certified_filled_kept_boxes.pdf"), filled).unwrap();
 
     let Some(icc) = std::env::var_os("PDFRS_PDFA_ICC") else {
         return;

@@ -254,6 +254,8 @@ pub(crate) fn prepare_with<'a>(
     let time = options.signing_time.unwrap_or_else(std::time::SystemTime::now);
     let mut catalog = doc.catalog()?;
     // The lock the signature carries as a FieldMDP reference.
+    // The structure tree is written last (a direct root rewrites the catalog).
+    let mut structure = None;
     let (mut catalog_changed, lock) = match target {
         Target::Existing(ref field) => {
             // A document timestamp never gets an appearance.
@@ -272,7 +274,7 @@ pub(crate) fn prepare_with<'a>(
             // can be large) is read only when a widget has an area.
             let visible = !is_timestamp
                 && (options.rect.is_some_and(has_area) || options.additional_widgets.iter().any(|w| has_area(w.rect)));
-            let mut structure = if visible { Structure::load(doc) } else { None };
+            structure = if visible { Structure::load(doc) } else { None };
             let new = NewField {
                 name,
                 sig_id,
@@ -285,9 +287,6 @@ pub(crate) fn prepare_with<'a>(
             } else {
                 multi_widget_field(doc, &mut update, options, &new, (page, page_id), structure.as_mut())?
             };
-            if let Some(structure) = structure {
-                structure.write(&mut update);
-            }
             let lock = lock_id.and_then(|_| acroform::lock_params(doc, &new_lock()));
             (add_to_acroform(doc, &mut update, &mut catalog, field_id), lock)
         }
@@ -303,6 +302,9 @@ pub(crate) fn prepare_with<'a>(
     }
     if catalog_changed {
         update.set(root_id, Object::Dictionary(catalog));
+    }
+    if let Some(structure) = structure {
+        structure.write(&mut update);
     }
 
     let (body, contents_at, byte_range_at) =

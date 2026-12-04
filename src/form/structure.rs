@@ -98,8 +98,7 @@ impl<'a> Structure<'a> {
             return Marking::Artifact;
         }
         // The widget's own parent-tree entry goes with it.
-        self.tree.remove(&key);
-        self.tree_changed = true;
+        self.remove_entry(key);
         // The element's /K: the marked content instead of the widget.
         let content = match element.get("Pg").and_then(Object::as_reference) == Some(page_id) {
             true => Object::Integer(mcid),
@@ -127,8 +126,7 @@ impl<'a> Structure<'a> {
         let Some((key, element_id)) = self.element_of(doc, widget) else {
             return;
         };
-        self.tree.remove(&key);
-        self.tree_changed = true;
+        self.remove_entry(key);
         let Some(mut element) = self.element(doc, element_id) else {
             return;
         };
@@ -140,22 +138,28 @@ impl<'a> Structure<'a> {
         }
     }
 
-    /// Takes the empty element `id` out of its parent's `/K`; a parent left
-    /// empty goes too (not the root).
+    /// Takes the empty element `id` out of its parent's `/K` (and its `/ID`
+    /// out of the ID tree); a parent left empty goes too (not the root). An
+    /// element whose `/P` is not an element (the root, or missing when the
+    /// root is direct) is taken out of the root's `/K`.
     fn detach(&mut self, doc: &Document<'a>, id: ObjId, depth: usize) {
         let Some(element) = self.element(doc, id) else { return };
-        let Some(parent_id) = element.get("P").and_then(Object::as_reference) else {
+        let parent = element
+            .get("P")
+            .and_then(Object::as_reference)
+            .filter(|&p| Some(p) != self.root_id)
+            .and_then(|p| Some((p, self.element(doc, p)?)));
+        let Some((parent_id, mut parent)) = parent else {
+            if remove_kid(doc, &mut self.root, id) {
+                self.root_changed = true;
+                self.element_gone(doc, &element);
+            }
             return;
         };
-        if parent_id == self.root_id {
-            remove_kid(doc, &mut self.root, id);
-            self.root_changed = true;
+        if !remove_kid(doc, &mut parent, id) {
             return;
         }
-        let Some(mut parent) = self.element(doc, parent_id) else {
-            return;
-        };
-        remove_kid(doc, &mut parent, id);
+        self.element_gone(doc, &element);
         let empty = is_empty(doc, &parent);
         self.elements.insert(parent_id, parent);
         if empty && depth < MAX_DEPTH {
@@ -172,8 +176,7 @@ impl<'a> Structure<'a> {
         let key = self.next_key;
         self.next_key = key.checked_add(1)?;
         page_dict.insert(key_name("StructParents"), Object::Integer(key));
-        self.tree.insert(key, Object::Array(Vec::new()));
-        self.tree_changed = true;
+        self.set_entry(key, Object::Array(Vec::new()));
         self.root
             .insert(key_name("ParentTreeNextKey"), Object::Integer(self.next_key));
         self.root_changed = true;
@@ -233,8 +236,7 @@ impl<'a> Structure<'a> {
             }
             Some(Object::Array(mut items)) => {
                 place(&mut items);
-                self.tree.insert(page_key, Object::Array(items));
-                self.tree_changed = true;
+                self.set_entry(page_key, Object::Array(items));
             }
             _ => return false,
         }
@@ -284,14 +286,19 @@ fn replace_reference<'a>(doc: &Document<'a>, element: &mut Dict<'a>, widget: Obj
     }
 }
 
-/// Removes the kid `id` from an element's (or the root's) `/K`.
-fn remove_kid<'a>(doc: &Document<'a>, element: &mut Dict<'a>, id: ObjId) {
+/// Removes the kid `id` from an element's (or the root's) `/K`; `false` if
+/// it is not there.
+fn remove_kid<'a>(doc: &Document<'a>, element: &mut Dict<'a>, id: ObjId) -> bool {
     let items = match element.get("K").map(|k| (k.clone(), doc.deref(k))) {
-        None => return,
+        None => return false,
         Some((_, Ok(Object::Array(items)))) => items,
         Some((k, _)) => vec![k],
     };
+    let before = items.len();
     let kept: Vec<Object<'a>> = items.into_iter().filter(|k| k.as_reference() != Some(id)).collect();
+    if kept.len() == before {
+        return false;
+    }
     match kept.len() {
         0 => {
             element.remove("K");
@@ -299,6 +306,7 @@ fn remove_kid<'a>(doc: &Document<'a>, element: &mut Dict<'a>, id: ObjId) {
         1 => element.insert(key_name("K"), kept.into_iter().next().unwrap_or(Object::Null)),
         _ => element.insert(key_name("K"), Object::Array(kept)),
     }
+    true
 }
 
 /// Whether an element has no kids left.
