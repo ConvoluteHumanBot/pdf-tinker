@@ -14,6 +14,7 @@ Most PDF libraries load the whole document into an object tree before doing anyt
 | Text location / search *(stable)* | same as text extraction, plus glyph geometry | anything else |
 | Signing in append mode, PAdES B-B to B-LTA *(available)* | trailer, catalog, AcroForm, target page | page contents, a full object tree |
 | Form reading and filling *(available, feature `form`)* | trailer, catalog, AcroForm field tree, field and widget dictionaries (pages only to place widgets) | page contents, a full object tree |
+| Appending pages *(in progress, feature `append`)* | target: page tree root, catalog, AcroForm; sources: the imported pages and the objects they reference | the target's page contents, a full object tree |
 | Editing *(planned)* | everything: a full, owned object model | n/a |
 
 Design principles:
@@ -229,6 +230,19 @@ Feature `form`, off by default. Forms are a separate strategy: parsing a documen
 - **pyHanko 0.38**, on certified (P = 2) forms that are filled and then reset, keeps every signature intact, valid and trusted and rates the changes as form filling. Two cases fail only its default difference policy, where pdfrs follows ISO 32000: a radio button's widget state (pyHanko doesn't track widgets without a name) and a multi-select list box's `/I` selection indices.
 - **veraPDF** finds filled PDF/A-2b forms conformant when the text is drawn with an embedded font (also at level U).
 
+### Appending pages
+
+Feature `append`, off by default, in progress. Pages of other PDFs, whole PDFs and blank pages are added at the end of a document as an incremental update, which keeps existing signatures valid. Annotations and form fields of imported pages are kept working (links relinked, fields merged into the AcroForm), flattened into the page, or removed.
+
+| Feature | Status |
+|---|---|
+| Blank pages (`Source::blank`), pages of other PDFs (`Source::document`, `Source::pages` in any order, the target itself included), through `append::append` / `append::append_appended` (the new revision alone) | ✅ |
+| Annotations (`AppendOptions::with_annotations`): `Keep` (default: links relinked to the copies, form fields joining the target's AcroForm, renamed `name_2`... on conflict, signed signatures copied unsigned), `Flatten` (stored appearances drawn into the page) or `Remove`; layers and the PDF version carried over | ✅ |
+| Documents with approval signatures: accepted, each signature keeps covering its own revision. Certified documents are refused | ✅ |
+| Images as pages (JPEG, PNG), PDF/A and PDF/UA targets, tagging imported content in tagged targets | ❌ (next steps) |
+
+**External validation:** on the real-world corpus every document can be appended to itself and to the others without repair, with the existing pages' text unchanged and imported pages extracting like their source. MuPDF renders imported pages pixel-identical to their source pages, and pypdf reads every output in strict mode without warnings.
+
 ## Stability
 
 Text extraction (`pdfrs::text`: `TextExtractor`, `Document::extract_text`) and text location/search (`page_glyphs`, `search`, `search_page`, `Document::search`) are **stable**: their scope is complete for now and changes to them are deliberate.
@@ -270,7 +284,7 @@ The next milestones, roughly in order:
 3. ~~**Text location / search API.**~~ Done: `page_glyphs`, `search` / `search_page` with per-line rectangles. Text extraction and search are now **stable**; their refinements are listed under [Known limits](#known-limits-of-the-stable-components).
 4. **Encryption.** Standard security handler (RC4, AES-128/256) behind a `crypto` feature with external crypto crates.
 5. ~~**Incremental signing.**~~ Done: PAdES B-B to B-LTA, verification, timestamps, LTV, appearances, certification, PKCS#11. Efficiency work done: exact signature size, appended output without copying the original. Certificate trust validation done (caller roots, RFC 5280 paths, OCSP/CRL offline or through a pluggable fetcher, ETSI EN 319 102-1 time model). *Next:* RSASSA-PSS, PKCS#12.
-6. **Editing.** Forms are available (feature `form`: reading, filling, generated appearances, reset, PDF/A-aware fonts, hybrid XFA, flattening and field removal, adding fields, PDF/UA); push buttons and rich text come later. *Planned:* an owned, mutable object model and a writer (full rewrite and incremental save).
+6. **Editing.** Forms are available (feature `form`: reading, filling, generated appearances, reset, PDF/A-aware fonts, hybrid XFA, flattening and field removal, adding fields, PDF/UA); push buttons and rich text come later. Appending pages is in progress (feature `append`: blank pages and pages of other PDFs done; images next). *Planned:* an owned, mutable object model and a writer (full rewrite and incremental save).
 7. **Performance work.** Memory-mapped input, benchmarks, SIMD in hot loops if profiling justifies it, parallel page extraction.
 8. **Rendering** (long term). Another `ContentSink` on top of the same interpreter.
 
@@ -325,7 +339,8 @@ src/
 ├── text/                 text extraction + location/search strategy
 ├── write/                object serialization, incremental updates
 ├── acroform.rs           field-tree walk, DocMDP/FieldMDP permissions (shared by signing and forms)
-├── appearance/           appearance building blocks: text layout, TrueType subsetting and embedding
+├── appearance/           appearance building blocks: text layout, TrueType subsetting and embedding, placement
+├── append/               append strategy: blank pages and pages of other PDFs as a new revision
 ├── form/                 form strategy: reading, filling, adding, flattening fields; generated appearances
 ├── tagged.rs             widgets in the logical structure of tagged PDFs (shared by signing and forms)
 └── sign/                 signing strategy (prepare/embed, Signer trait), signature reading
@@ -334,7 +349,7 @@ src/
 Layers depend only on the layers below them:
 
 ```text
-strategies   text::TextExtractor, search, sign, form   (future: editing, rendering)
+strategies   text::TextExtractor, search, sign, form, append   (future: editing, rendering)
 content      ContentParser + Interpreter  ->  ContentSink events
 document     Document::resolve / page / decode_stream (lazy, cached object streams)
 xref         object number -> byte offset / object stream slot

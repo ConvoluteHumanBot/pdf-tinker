@@ -68,16 +68,26 @@ src/
 │                     tracking the glyph behind every character); search.rs = SearchOptions, TextMatch,
 │                     TextGlyph, normalisation + matching
 ├── write/            serialize.rs (Object -> bytes); IncrementalUpdate: append objects + xref section
-│                     (table or stream, matching the newest section) + trailer with /Prev; the revision
+│                     (table or stream, matching the newest section; tables start with the `0 1` free-list head) + trailer with /Prev; the revision
 │                     is written on its own (write_appended), never with a copy of the original
-├── acroform.rs       (feature `sign` or `form`, crate-internal) AcroForm field-tree walk, DocMDP/FieldMDP
-│                     reading, shared by signing and form filling
-├── appearance/       (feature `sign` or `form`, crate-internal) appearance-stream building blocks shared by
-│                     signing and form filling: text.rs (Helvetica widths, word wrap, automatic size),
-│                     truetype.rs (TrueTypeFont: own sfnt reader + subsetter, separate from the stable
-│                     font/), embed.rs (Type0/CIDFontType2 embedding for PDF/A), pdfa.rs (PDF/A
-│                     and PDF/UA declarations from the XMP metadata, pdfaid:part / pdfuaid:part), mod.rs
-│                     (rotation)
+├── acroform.rs       (feature `sign`, `form` or `append`, crate-internal) AcroForm field-tree walk,
+│                     DocMDP/FieldMDP reading, shared by signing and form filling (append: DocMDP only)
+├── append/           (feature `append`, not default) append::append / append_appended, Source (document,
+│                     pages, blank), AppendOptions + Annotations (Keep / Flatten / Remove): pages appended as
+│                     an incremental update. tree.rs: root /Pages (/Kids, /Count, one intermediate node above
+│                     16 pages); copy.rs: Copier (lazy deep copy, new numbers, once per source; never follows
+│                     catalog/page tree/structure/signatures/annotations not imported; destinations relinked);
+│                     import.rs: imported pages (inherited attributes resolved), the annotation modes, form
+│                     fields joining the target AcroForm (renamed on conflict); catalog.rs: catalog written
+│                     once, AcroForm merge, layers (/OCProperties), /Version
+├── appearance/       (feature `sign` or `form`, crate-internal; with `append` alone only place.rs)
+│                     appearance-stream building blocks shared by signing and form filling: text.rs
+│                     (Helvetica widths, word wrap, automatic size), truetype.rs (TrueTypeFont: own sfnt
+│                     reader + subsetter, separate from the stable font/), embed.rs (Type0/CIDFontType2
+│                     embedding for PDF/A), pdfa.rs (PDF/A and PDF/UA declarations from the XMP metadata,
+│                     pdfaid:part / pdfuaid:part), place.rs (feature `form` or `append`: an appearance's
+│                     placement on the page, 12.5.5 and NoRotate, shared by form flattening and appended
+│                     pages with flattened annotations), mod.rs (rotation)
 ├── tagged.rs         (feature `sign` or `form`, crate-internal) widgets in the logical structure of tagged
 │                     PDFs (structure tree load/write, new /Form elements, /Tabs /S), shared by form
 │                     editing and signing
@@ -287,7 +297,10 @@ Next (see the README roadmap):
   - **Step 9 merged (PR #8):** adding fields (`form::add_fields`): text, check box, radio buttons, combo and list box, empty signature field (push buttons not supported); dotted names add missing parents; values checked as when filling; appearances generated (Helvetica or a caller font, PDF/A and PDF/UA rules as for filling; buttons drawn with paths, no font); tagged documents get a `/Form` element per widget and `/Tabs /S`. Refused in certified documents and for FieldMDP-locked names. Checked: every corpus document gets new fields with its text unchanged; pypdf and PyMuPDF read them back; veraPDF PDF/UA-1 adds only the non-embedded Helvetica rule. **PDF/UA:** documents declaring it (XMP `pdfuaid:part`) follow PDF/A's font rule in filling, flattening, adding fields and visible signatures (ISO 14289-1 7.21.4.1), and new visible fields need a tooltip.
   - **Step 10 merged (PR #11):** NoRotate widgets when flattening, structure trees edited in place (direct roots, ID tree), regenerated appearances keep a matching `/BBox` and `/Matrix` (EU DSS then rates certified fills as form filling). Validators, MuPDF renders and veraPDF PDF/UA-1 as before.
   - **Not done (possible later improvements):** push buttons, writing rich text.
-- [ ] Appending pages, PDFs and images at the end of a document, as a new revision: in progress on branch `append` (module and feature `append`), see `APPEND.md` (maintainer, 2026-12-04; ISO file attachments are not part of it)
+- [ ] Appending pages, PDFs and images at the end of a document, as a new revision: in progress on branch `append` (module and feature `append`), see `APPEND.md` (maintainer, 2026-12-04; ISO file attachments are not part of it).
+  - [x] Steps 1–2 (PR #12): blank pages; pages of other PDFs (`Source::document`, `Source::pages`) with three annotation modes (maintainer, 2026-12-04): `Keep` (default: annotations and form fields keep working, links relinked to the copies, fields joining the target's AcroForm, renamed `name_2`... on conflict, signed signatures copied unsigned), `Flatten` (stored appearances drawn into the content) and `Remove`. Certified targets refused. Checked on the corpus (prefix, no repair, existing text unchanged, imported pages extract like their source); MuPDF renders imported pages pixel-identical to their source; pypdf strict reads every output without warnings.
+  - [x] Shared writer: classic xref sections start with the `0 1` free-list head (pypdf strict warned on every classic-table update); pyHanko, iText and DSS verdicts unchanged (A/B on the signing and form samples).
+  - [ ] Images (JPEG, PNG), PDF/A and PDF/UA targets, tagged targets, validators after signatures.
 - [ ] Owned object model + writer for editing
 - [ ] Benchmarks, mmap input, cargo-fuzz targets
 
