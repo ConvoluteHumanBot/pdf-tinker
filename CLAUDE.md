@@ -12,7 +12,9 @@ MIT, Copyright (c) 2026 Alessandro Ragusi (`LICENSE`, `license = "MIT"` in Cargo
 
 ## Commands
 
-The Rust toolchain is installed in `~/.cargo/bin` and may not be on `PATH` in a fresh shell. In PowerShell, prepend it with `$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"`.
+**Location (since 2026-12-04):** on the main development machine the checkout lives in WSL (`Ubuntu-26.04`): `~/github/pdfrs`, feature worktrees `~/github/pdfrs-<task>`, the benchmark at `~/github/pdf-bench`. Cargo runs natively there; `scripts/wsl-test.sh <cargo args>` does the same with the build in `~/pdfrs-target` (main) or `~/pdfrs-target-<folder>` (worktrees), so parallel builds never wait on each other's cargo lock. `gh` is installed and logged in, and git uses SSH.
+
+The Rust toolchain is installed in `~/.cargo/bin` and may not be on `PATH` in a fresh shell. On Windows, in PowerShell, prepend it with `$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"`.
 
 ```sh
 cargo build
@@ -20,13 +22,13 @@ cargo fmt                                            # rustfmt.toml: max_width =
 cargo clippy --all-targets -- -D warnings            # must be clean
 cargo clippy --no-default-features --all-targets -- -D warnings
 cargo doc --no-deps                                  # RUSTDOCFLAGS=-D warnings in CI
-cargo test                                           # see Windows caveat below
+cargo test                                           # on Windows: see the caveat below
 PDFRS_BLESS=1 cargo test --test corpus               # rewrite golden files (review the diff!)
 cargo run --release --example extract -- file.pdf [--spans] [--stream-order]
 cargo run --release --example inspect -- file.pdf    # structure only, prints no document text
 ```
 
-Benchmark: it lives in the separate repository [pdf-bench](https://github.com/ConvoluteHumanBot/pdf-bench), checked out locally at `../pdf-tinker-bench` (any folder name works). Run `./setup.sh` once, then `./run.sh [--operation extract|sign]`, under Linux/WSL.
+Benchmark: it lives in the separate repository [pdf-bench](https://github.com/ConvoluteHumanBot/pdf-bench), checked out locally at `../pdf-bench` (any folder name works; next to this checkout it reads the private corpus from here). Run `./setup.sh` once, then `./run.sh [--operation extract|sign]`, under Linux/WSL.
 - **Compared libraries:**
   - extraction: OpenPDF (built from `../openPDF`), MuPDF (PyMuPDF) and pypdf;
   - signing: OpenPDF and pyHanko.
@@ -34,7 +36,7 @@ Benchmark: it lives in the separate repository [pdf-bench](https://github.com/Co
 - **When to run:** after performance-relevant changes. Compare against previous `results/*-<operation>.json` from the same machine.
 - **What lives here:** only the summary tables (README "Performance" section).
 
-**Windows caveat:** on the main development machine, Smart App Control blocks locally built executables (`os error 4551`): test binaries, and the build scripts and proc macros pulled in by the `pades` dependencies. Without `pades`, build, clippy and doc work on Windows. **Tests, and everything with `pades`/`pkcs11`, run in WSL**:
+**Windows caveat** (for a checkout on the Windows side; the reason the work moved to WSL): on the main development machine, Smart App Control blocks locally built executables (`os error 4551`): test binaries, and the build scripts and proc macros pulled in by the `pades` dependencies. Without `pades`, build, clippy and doc work on Windows. **Tests, and everything with `pades`/`pkcs11`, run in WSL**:
 
 ```sh
 wsl.exe -d Ubuntu-26.04 --cd <repo> -- bash scripts/wsl-test.sh test --all-features [--test pades]
@@ -192,7 +194,7 @@ As of 2026-12-01 the maintainer has marked **text extraction** (`text::TextExtra
 - **Each branch tracks its work in `<TASK>.md`** at the repo root (e.g. `EDITING.md`). The main session writes the initial brief; from then on only that branch edits it: decisions, progress, files touched outside its area, and the text proposed for this file and the README (folded in by the main session at merge).
 - **Shared files** (`Cargo.toml`, `src/lib.rs`, `src/error.rs`, `tests/api.rs`, `tests/common/mod.rs`): change them only as much as the feature needs and list every such change in the task file, so merges stay predictable. Moving code between modules, or touching the stable components, needs the maintainer's OK first.
 - **Private corpus:** `tests/corpus/private/` is gitignored, so a new worktree doesn't have it; the main session copies it in. The corpus test in a worktree must still see all private documents (otherwise "extraction unchanged" isn't checked).
-- **WSL from a worktree:** `wsl.exe -d Ubuntu-26.04 --cd /mnt/c/Users/andxor/github/pdfrs-<task> -- bash scripts/wsl-test.sh ...`.
+- **Building in a worktree:** `cd ~/github/pdfrs-<task> && bash scripts/wsl-test.sh ...` (its own `~/pdfrs-target-pdfrs-<task>`).
 - **Rules every session follows** (Claude's per-folder memory doesn't carry across worktrees, so they are written here): never `std::env::set_var` in tests; follow ISO 32000 and the other specs even where a validator's defaults are stricter; external tools (pyHanko, MuPDF, pypdf, veraPDF, OpenPDF) are only called, never copied from; never print the text or personal data of private PDFs, summarise instead; commit and push only when the maintainer asks; merging into `main` happens only from the main session.
 
 Active branches:
