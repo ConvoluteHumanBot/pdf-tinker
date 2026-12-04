@@ -186,8 +186,15 @@ fn integer<'a>(doc: &Document<'a>, dict: &Dict<'a>, key: &str) -> Option<i64> {
 /// of the certification signature (`/Perms /DocMDP`), the DocMDP references
 /// of signatures, and the `/Lock /P` of signed fields (PDF 2.0).
 pub(crate) fn docmdp_permissions(doc: &Document<'_>) -> Result<Option<DocMdpPermissions>> {
+    docmdp_permissions_in(doc, &signature_fields(doc)?)
+}
+
+/// [`docmdp_permissions`] from terminal fields the caller already collected
+/// ([`fields`]; only signature fields are read), to walk the tree once.
+pub(crate) fn docmdp_permissions_in<'a>(doc: &Document<'a>, fields: &[Field<'a>]) -> Result<Option<DocMdpPermissions>> {
     let mut found: Vec<DocMdpPermissions> = certification_signature(doc)?.map(|(_, p)| p).into_iter().collect();
-    for field in signature_fields(doc)? {
+    let signature_fields = fields.iter().filter(|f| f.field_type.as_deref() == Some(&b"Sig"[..]));
+    for field in signature_fields {
         let Some(sig) = field.dict.get("V").and_then(|v| doc.resolve_dict(v).ok()) else {
             continue;
         };
@@ -243,14 +250,6 @@ impl<'a> Field<'a> {
     }
 }
 
-/// All fully qualified field names (any type), used to keep new names unique.
-#[cfg(feature = "sign")]
-pub(crate) fn field_names(doc: &Document<'_>) -> Result<Vec<String>> {
-    let mut names = Vec::new();
-    walk_fields(doc, &mut |field| names.push(field.name))?;
-    Ok(names)
-}
-
 /// The first terminal field with this fully qualified name.
 #[cfg(feature = "sign")]
 pub(crate) fn find_field<'a>(doc: &Document<'a>, name: &str) -> Result<Option<Field<'a>>> {
@@ -264,7 +263,6 @@ pub(crate) fn find_field<'a>(doc: &Document<'a>, name: &str) -> Result<Option<Fi
 }
 
 /// Every terminal field, in the order of the field tree.
-#[cfg(feature = "form")]
 pub(crate) fn fields<'a>(doc: &Document<'a>) -> Result<Vec<Field<'a>>> {
     let mut fields = Vec::new();
     walk_fields(doc, &mut |field| fields.push(field))?;
