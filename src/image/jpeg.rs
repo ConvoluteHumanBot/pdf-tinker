@@ -24,12 +24,12 @@ impl JpegImage {
     }
 
     /// Width in pixels.
-    pub(crate) fn width(&self) -> u32 {
+    pub fn width(&self) -> u32 {
         self.header.width
     }
 
     /// Height in pixels.
-    pub(crate) fn height(&self) -> u32 {
+    pub fn height(&self) -> u32 {
         self.header.height
     }
 

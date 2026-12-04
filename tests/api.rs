@@ -174,6 +174,7 @@ fn writing_and_signing_api() {
     let _: (&String, Option<f64>, &Option<JpegImage>) = (&look.text, look.font_size, &look.image);
     let _: [ImagePosition; 2] = [look.image_position, ImagePosition::Left];
     let _: fn(Vec<u8>) -> pdfrs::Result<JpegImage> = JpegImage::from_bytes;
+    let _: [fn(&JpegImage) -> u32; 2] = [JpegImage::width, JpegImage::height];
     use pdfrs::sign::TrueTypeFont;
     let _: fn(Vec<u8>) -> pdfrs::Result<TrueTypeFont> = TrueTypeFont::from_bytes;
     let _ = |bytes: &[u8]| -> pdfrs::Result<TrueTypeFont> { TrueTypeFont::from_bytes(bytes) };
