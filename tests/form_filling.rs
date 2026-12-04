@@ -221,6 +221,85 @@ fn comb_password_border_and_rotation() {
 }
 
 #[test]
+fn matching_appearance_boxes_are_kept() {
+    use pdfrs::Object;
+    // 200 x 20 widgets whose current appearance box is at the rectangle's
+    // coordinates (a), at the origin (o), a placeholder (p); a 20 x 100
+    // widget turned by /MK /R 90 whose matrix has no translation (r).
+    let mut b = text_document(&[""]);
+    let at_rect = b.add_stream("/Type /XObject /Subtype /Form /BBox [100 700 300 720]", b"");
+    let at_origin = b.add_stream("/Type /XObject /Subtype /Form /BBox [0 0 200 20]", b"");
+    let placeholder = b.add_stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", b"");
+    let turned = b.add_stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 20] /Matrix [0 1 -1 0 0 0]",
+        b"",
+    );
+    let a = b.add(&format!(
+        "<< /FT /Tx /T (a) /Rect [100 700 300 720] /AP << /N {at_rect} 0 R >> >>"
+    ));
+    let o = b.add(&format!(
+        "<< /FT /Tx /T (o) /Rect [100 650 300 670] /AP << /N {at_origin} 0 R >> >>"
+    ));
+    let p = b.add(&format!(
+        "<< /FT /Tx /T (p) /Rect [100 600 300 620] /AP << /N {placeholder} 0 R >> >>"
+    ));
+    let r = b.add(&format!(
+        "<< /FT /Tx /T (r) /Rect [100 400 120 500] /MK << /R 90 >> /AP << /N {turned} 0 R >> >>"
+    ));
+    b.set(
+        1,
+        &format!(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{a} 0 R {o} 0 R {p} 0 R {r} 0 R] \
+             /DA (/Helv 0 Tf 0 g) >> >>"
+        ),
+    );
+    b.set(
+        5,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+             /Annots [{a} 0 R {o} 0 R {p} 0 R {r} 0 R] >>"
+        ),
+    );
+    let pdf = b.build();
+    let values: Vec<(&str, FieldValue)> = ["a", "o", "p", "r"].iter().map(|t| (*t, text("Hi"))).collect();
+    let out = fill(&pdf, &values, &FillOptions::default()).unwrap();
+    let ints = |v: [i64; 4]| Object::Array(v.map(Object::Integer).to_vec());
+
+    // Same size: the old box, the drawing moved into it.
+    let (content, dict) = appearance_of(&out, b"a");
+    assert_eq!(dict.get("BBox"), Some(&ints([100, 700, 300, 720])));
+    assert!(dict.get("Matrix").is_none());
+    assert!(content.starts_with("q 1 0 0 1 100 700 cm\n/Tx BMC\n"), "{content}");
+    assert!(content.ends_with("EMC\nQ\n"), "{content}");
+    let (content, dict) = appearance_of(&out, b"o");
+    assert_eq!(dict.get("BBox"), Some(&ints([0, 0, 200, 20])));
+    assert!(content.starts_with("/Tx BMC\n"), "{content}");
+    // Another size: the widget's.
+    let (content, dict) = appearance_of(&out, b"p");
+    assert_eq!(dict.get("BBox"), Some(&ints([0, 0, 200, 20])));
+    assert!(content.starts_with("/Tx BMC\n"), "{content}");
+    // Same orientation: the old matrix kept (its translation does not
+    // matter, ISO 32000-1 12.5.5).
+    let (_, dict) = appearance_of(&out, b"r");
+    assert_eq!(
+        dict.get("Matrix"),
+        Some(&Object::Array([0, 1, -1, 0, 0, 0].map(Object::Integer).to_vec()))
+    );
+
+    // Drawn where a box at the origin draws it: flattened, the text of `a`
+    // sits exactly 50 pt above that of `o`.
+    let flat = form::flatten(&Document::parse(&out).unwrap(), &["a", "o"], &FlattenOptions::default()).unwrap();
+    let found = Document::parse(&flat).unwrap().search("Hi").unwrap();
+    assert_eq!(found.len(), 2);
+    let (upper, lower) = match found[0].bbox.y0 > found[1].bbox.y0 {
+        true => (found[0].bbox, found[1].bbox),
+        false => (found[1].bbox, found[0].bbox),
+    };
+    assert!((upper.x0 - lower.x0).abs() < 1e-6, "{upper:?} {lower:?}");
+    assert!((upper.y0 - lower.y0 - 50.0).abs() < 1e-6, "{upper:?} {lower:?}");
+}
+
+#[test]
 fn text_that_does_not_fit_is_refused() {
     let pdf = sample_form(false);
     let generate = FillOptions::default();

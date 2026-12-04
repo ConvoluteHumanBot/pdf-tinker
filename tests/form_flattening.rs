@@ -447,14 +447,13 @@ fn reference(n: u32) -> Object<'static> {
     Object::Reference(pdfrs::ObjId::new(n, 0))
 }
 
-/// The parent tree's entries (one flat `/Nums` node).
+/// The parent tree's entries, in key order (and its `/Limits` checked).
 fn parent_tree<'a>(doc: &Document<'a>) -> Vec<(i64, Object<'a>)> {
     let root = object(doc, 7);
-    let tree = doc.resolve_dict(root.get("ParentTree").unwrap()).unwrap();
-    let Some(Ok(Object::Array(nums))) = tree.get("Nums").map(|n| doc.deref(n)) else {
-        panic!("no /Nums")
-    };
-    nums.chunks(2).map(|p| (p[0].as_i64().unwrap(), p[1].clone())).collect()
+    let entries = common::tree_entries(doc, root.get("ParentTree").unwrap(), "Nums");
+    let entries: Vec<(i64, Object<'a>)> = entries.into_iter().map(|(k, v)| (k.as_i64().unwrap(), v)).collect();
+    assert!(entries.windows(2).all(|w| w[0].0 < w[1].0), "keys in order");
+    entries
 }
 
 /// The `/PrintField` attributes of an element: role and checked state.
@@ -543,8 +542,8 @@ fn pages_without_a_parent_tree_key_get_one() {
     let pdf = tagged_form(false);
     let out = flatten(&pdf, &["name"]).unwrap();
     let doc = Document::parse(&out).unwrap();
-    // The next free key (ParentTreeNextKey 3), MCID 0; the tree is written
-    // as one flat node, without the widget's key 1.
+    // The next free key (ParentTreeNextKey 3), MCID 0, at the end of the
+    // tree's leaf (its /Limits now 2..3), without the widget's key 1.
     let page = doc.page(0).unwrap();
     assert_eq!(page.dict().get("StructParents"), Some(&Object::Integer(3)));
     assert_eq!(object(&doc, 7).get("ParentTreeNextKey"), Some(&Object::Integer(4)));
@@ -553,6 +552,165 @@ fn pages_without_a_parent_tree_key_get_one() {
         [(2, reference(13)), (3, Object::Array(vec![reference(11)]))]
     );
     assert!(content(&out, 0).contains("/Form <</MCID 0>> BDC\n"));
+}
+
+/// The keys of the ID tree, in tree order (its `/Limits` checked).
+fn id_tree(doc: &Document<'_>) -> Vec<Vec<u8>> {
+    let root = object(doc, 7);
+    common::tree_entries(doc, root.get("IDTree").unwrap(), "Names")
+        .into_iter()
+        .map(|(k, _)| k.as_string().unwrap().to_vec())
+        .collect()
+}
+
+#[test]
+fn structure_trees_are_edited_in_place() {
+    let pdf = tagged_form_with_trees();
+    let doc = Document::parse(&pdf).unwrap();
+    let keys = |doc: &Document<'_>| -> Vec<i64> { parent_tree(doc).into_iter().map(|(k, _)| k).collect() };
+
+    // Removing `name`: its key leaves the first leaf, its ID the ID tree's
+    // leaf; nothing else of the trees, nor the root, is rewritten.
+    let appended = form::remove_appended(&doc, &["name"], &opts()).unwrap();
+    for n in [61, 64] {
+        assert!(rewrites(&appended, n), "object {n}");
+    }
+    for n in [7, 60, 62, 63] {
+        assert!(!rewrites(&appended, n), "object {n}");
+    }
+    let out = [pdf.clone(), appended].concat();
+    let reread = Document::parse(&out).unwrap();
+    assert_eq!(keys(&reread), [0, 2]);
+    assert_eq!(id_tree(&reread), [b"e2".to_vec()]);
+    assert_eq!(
+        object(&reread, 61).get("Limits"),
+        Some(&Object::Array(vec![Object::Integer(0); 2]))
+    );
+
+    // Removing `check`: the second leaf is left empty and leaves its parent.
+    let appended = form::remove_appended(&doc, &["check"], &opts()).unwrap();
+    for n in [60, 64] {
+        assert!(rewrites(&appended, n), "object {n}");
+    }
+    for n in [7, 61, 62, 63] {
+        assert!(!rewrites(&appended, n), "object {n}");
+    }
+    let out = [pdf.clone(), appended].concat();
+    let reread = Document::parse(&out).unwrap();
+    assert_eq!(keys(&reread), [0, 1]);
+    assert_eq!(
+        object(&reread, 60).get("Kids"),
+        Some(&Object::Array(vec![reference(61)]))
+    );
+    assert_eq!(id_tree(&reread), [b"e1".to_vec()]);
+
+    // Both: the ID tree is left without entries.
+    let out = form::remove(&doc, &["name", "check"], &opts()).unwrap();
+    let reread = Document::parse(&out).unwrap();
+    assert_eq!(keys(&reread), [0]);
+    assert!(id_tree(&reread).is_empty());
+
+    // Flattening `name`: its key goes and the page's array, in the first
+    // leaf, maps MCID 1 to the element, which keeps its ID.
+    let appended = form::flatten_appended(&doc, &["name"], &opts()).unwrap();
+    assert!(rewrites(&appended, 61));
+    for n in [7, 60, 62, 63, 64] {
+        assert!(!rewrites(&appended, n), "object {n}");
+    }
+    let out = [pdf.clone(), appended].concat();
+    let reread = Document::parse(&out).unwrap();
+    assert_eq!(
+        parent_tree(&reread),
+        [
+            (0, Object::Array(vec![reference(9), reference(11)])),
+            (2, reference(13))
+        ]
+    );
+    assert_eq!(id_tree(&reread), [b"e1".to_vec(), b"e2".to_vec()]);
+}
+
+#[test]
+fn direct_structure_roots() {
+    // Without a document element: the emptied element leaves the root's
+    // /K, so the root changes and becomes an object of its own.
+    let pdf = tagged_form_direct_root(false);
+    let out = form::remove(&Document::parse(&pdf).unwrap(), &["name"], &opts()).unwrap();
+    let doc = Document::parse(&out).unwrap();
+    let catalog = doc.catalog().unwrap();
+    let Some(Object::Reference(root_id)) = catalog.get("StructTreeRoot") else {
+        panic!("the root is an indirect object")
+    };
+    assert!(catalog.get("AcroForm").is_some(), "the catalog keeps its entries");
+    let root = doc.resolve_dict(&Object::Reference(*root_id)).unwrap();
+    assert_eq!(root.get("K"), Some(&Object::Array(vec![reference(9), reference(13)])));
+    let keys: Vec<i64> = common::tree_entries(&doc, root.get("ParentTree").unwrap(), "Nums")
+        .into_iter()
+        .map(|(k, _)| k.as_i64().unwrap())
+        .collect();
+    assert_eq!(keys, [0, 2]);
+    assert_eq!(names(&out).len(), 2);
+
+    // With a document element, flattened: the element holds the drawing.
+    let pdf = tagged_form_direct_root(true);
+    let out = flatten(&pdf, &["name"]).unwrap();
+    let doc = Document::parse(&out).unwrap();
+    assert!(matches!(
+        doc.catalog().unwrap().get("StructTreeRoot"),
+        Some(Object::Reference(_))
+    ));
+    assert_eq!(object(&doc, 11).get("K"), Some(&Object::Integer(1)));
+    assert!(content(&out, 0).contains("/Form <</MCID 1>> BDC\n"));
+}
+
+/// A one-page document with `/Rotate rotation` and two text widgets, 200 x
+/// 20 at (100, 700) with the NoRotate flag and at (100, 600) without.
+fn no_rotate_document(rotation: i32) -> Vec<u8> {
+    let mut b = text_document(&["BT /F1 12 Tf 72 740 Td (Body) Tj ET"]);
+    let ap = b.add_stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 200 20]",
+        b"0 0 1 rg 0 0 200 20 re f 1 0 0 rg 0 0 20 20 re f",
+    );
+    let fixed = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (fixed) /Rect [100 700 300 720] /F 20 /AP << /N {ap} 0 R >> >>"
+    ));
+    let turned = b.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (turned) /Rect [100 600 300 620] /F 4 /AP << /N {ap} 0 R >> >>"
+    ));
+    b.set(
+        5,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate {rotation} \
+             /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R /Annots [{fixed} 0 R {turned} 0 R] >>"
+        ),
+    );
+    b.set(
+        1,
+        &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{fixed} 0 R {turned} 0 R] >> >>"),
+    );
+    b.build()
+}
+
+#[test]
+fn no_rotate_widgets_stay_upright_on_rotated_pages() {
+    // ISO 32000-1 12.5.3: turned back by the page's rotation about the
+    // upper-left corner of the rectangle, (100, 720).
+    for (rotation, fixed) in [
+        (0, "1 0 0 1 100 700"),
+        (90, "0 1 -1 0 120 720"),
+        (180, "-1 0 0 -1 100 740"),
+        (270, "0 -1 1 0 80 720"),
+    ] {
+        let out = flatten(&no_rotate_document(rotation), &["fixed", "turned"]).unwrap();
+        let page = content(&out, 0);
+        assert!(
+            page.contains(&format!("q {fixed} cm /PdfrsFm1 Do Q\n")),
+            "{rotation}: {page}"
+        );
+        assert!(
+            page.contains("q 1 0 0 1 100 600 cm /PdfrsFm2 Do Q\n"),
+            "{rotation}: {page}"
+        );
+    }
 }
 
 #[test]
@@ -695,6 +853,11 @@ fn write_samples() {
         std::fs::write(dir.join(format!("{n}.pdf")), &filled).unwrap();
         std::fs::write(dir.join(format!("{n}.flat.pdf")), &flat).unwrap();
     }
+    // NoRotate: 904 (/Rotate 90), the same widget with and without the flag.
+    let pdf = no_rotate_document(90);
+    let flat = flatten(&pdf, &["fixed", "turned"]).unwrap();
+    std::fs::write(dir.join("904.pdf"), &pdf).unwrap();
+    std::fs::write(dir.join("904.flat.pdf"), &flat).unwrap();
     // Tagged: 902 (page with a parent-tree key), 903 (without), each also
     // with every field removed.
     for (n, classic) in [(902, true), (903, false)] {

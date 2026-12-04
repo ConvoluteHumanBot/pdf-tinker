@@ -6,7 +6,9 @@
 //! fields that get kids (or their `/Kids` arrays), the AcroForm (or the
 //! catalog, when the AcroForm is direct or new), the `/DR` font dictionary
 //! when Helvetica is added to it and, in tagged documents, the structure
-//! tree. The original bytes are never modified.
+//! tree (the changed nodes of its parent tree; the catalog too when its
+//! root is a direct object, which becomes indirect). The original bytes are
+//! never modified.
 
 use std::collections::{HashMap, HashSet};
 
@@ -1088,9 +1090,6 @@ fn update<'d, 'a>(
     }
     tree.write(&mut update);
     pages.write(doc, &mut update, tagged);
-    if let Some(structure) = structure {
-        structure.write(&mut update);
-    }
     match (existed, acroform_obj) {
         (true, obj) if form_changed => write_acroform(doc, &mut update, &catalog, obj, form)?,
         (true, _) => {}
@@ -1109,6 +1108,10 @@ fn update<'d, 'a>(
             catalog.insert(key("AcroForm"), Object::Reference(form_id));
             update.set(root, Object::Dictionary(catalog));
         }
+    }
+    // Last: a direct structure root rewrites the catalog as left above.
+    if let Some(structure) = structure {
+        structure.write(&mut update);
     }
     Ok(update)
 }

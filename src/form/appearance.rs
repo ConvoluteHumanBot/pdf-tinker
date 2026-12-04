@@ -620,6 +620,7 @@ pub(super) fn generate_streams<'f, 'a>(
             let stream = match look(doc, widget) {
                 Some(look) => {
                     let stream = stream(doc, &job, &da, &font, embedded.as_ref(), &look, q)?;
+                    let stream = keep_box(doc, widget, stream);
                     let dict = match &stream {
                         Object::Stream(s) => s.dict.clone(),
                         _ => Dict::new(),
@@ -925,6 +926,101 @@ pub(super) fn form_xobject<'a>(look: &Look, resources: Dict<'a>, bytes: Vec<u8>)
     }
     dict.insert(key("Resources"), Object::Dictionary(resources));
     Object::Stream(Stream::new(dict, bytes))
+}
+
+/// Largest difference between two box sizes still read as the same box, in
+/// points.
+const SAME_SIZE: f64 = 0.01;
+
+/// Keeps the box of the widget's current appearance when the new one has
+/// the same size and orientation: the new stream takes the old `/BBox` and
+/// `/Matrix` (its drawing moved into the box when the box does not start
+/// where the new one does), so that the widget's box stays as it was and
+/// only the drawing changes. Where an appearance goes depends only on the
+/// size of its box and the linear part of its matrix (ISO 32000-1 12.5.5),
+/// so the result shows the same as the new stream would.
+pub(super) fn keep_box<'a>(doc: &Document<'a>, widget: &Dict<'a>, new: Object<'a>) -> Object<'a> {
+    let Object::Stream(mut new) = new else {
+        return new;
+    };
+    let Some((_, old)) = normal_appearance(doc, widget) else {
+        return Object::Stream(new);
+    };
+    let (Some(old_box), Some(new_box)) = (
+        numbers::<4>(doc, &old.dict, "BBox"),
+        numbers::<4>(doc, &new.dict, "BBox"),
+    ) else {
+        return Object::Stream(new);
+    };
+    // A matrix that is there but unreadable is not kept.
+    let linear = |d: &Dict<'a>| match d.get("Matrix") {
+        None => Some([1.0, 0.0, 0.0, 1.0]),
+        Some(_) => numbers::<6>(doc, d, "Matrix").map(|m| [m[0], m[1], m[2], m[3]]),
+    };
+    let size = |b: [f64; 4]| ((b[2] - b[0]).abs(), (b[3] - b[1]).abs());
+    let ((ow, oh), (nw, nh)) = (size(old_box), size(new_box));
+    let same_matrix = match (linear(&old.dict), linear(&new.dict)) {
+        (Some(o), Some(n)) => o.iter().zip(n).all(|(a, b)| (a - b).abs() <= 1e-6),
+        _ => false,
+    };
+    if !(same_matrix && (ow - nw).abs() <= SAME_SIZE && (oh - nh).abs() <= SAME_SIZE) {
+        return Object::Stream(new);
+    }
+    let corner = |b: [f64; 4]| (b[0].min(b[2]), b[1].min(b[3]));
+    let ((ox, oy), (nx, ny)) = (corner(old_box), corner(new_box));
+    let (dx, dy) = (ox - nx, oy - ny);
+    if let Some(bbox) = old.dict.get("BBox") {
+        new.dict.insert(key("BBox"), bbox.clone());
+    }
+    match old.dict.get("Matrix") {
+        Some(matrix) => new.dict.insert(key("Matrix"), matrix.clone()),
+        None => {
+            new.dict.remove("Matrix");
+        }
+    }
+    if dx != 0.0 || dy != 0.0 {
+        let mut data = format!("q 1 0 0 1 {} {} cm\n", num(dx), num(dy)).into_bytes();
+        data.extend_from_slice(&new.data);
+        if !data.ends_with(b"\n") {
+            data.push(b'\n');
+        }
+        data.extend_from_slice(b"Q\n");
+        new = Stream::new(new.dict, data);
+    }
+    Object::Stream(new)
+}
+/// The widget's normal appearance stream (`/AP /N`, or the state `/AS`
+/// selects among several) and its object.
+pub(super) fn normal_appearance<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option<(ObjId, Stream<'a>)> {
+    let ap = doc.resolve_dict(widget.get("AP")?).ok()?;
+    // A stream is always indirect; several states are a dictionary of them.
+    let states = match ap.get("N")? {
+        Object::Reference(id) => match doc.resolve(*id).ok()? {
+            Object::Stream(stream) => return Some((*id, stream)),
+            Object::Dictionary(states) => states,
+            _ => return None,
+        },
+        Object::Dictionary(states) => states.clone(),
+        _ => return None,
+    };
+    let state = doc.deref(widget.get("AS")?).ok()?;
+    let state = state.as_name()?;
+    let (_, value) = states.iter().find(|(k, _)| k.as_bytes() == state)?;
+    let id = value.as_reference()?;
+    match doc.resolve(id).ok()? {
+        Object::Stream(stream) => Some((id, stream)),
+        _ => None,
+    }
+}
+
+/// Numbers of an array entry of `dict`, if it has exactly `N` finite ones.
+pub(super) fn numbers<'a, const N: usize>(doc: &Document<'a>, dict: &Dict<'a>, k: &str) -> Option<[f64; N]> {
+    let Ok(Object::Array(items)) = doc.deref(dict.get(k)?) else {
+        return None;
+    };
+    let values: Vec<f64> = items.iter().filter_map(|v| doc.deref(v).ok()?.as_f64()).collect();
+    let values: [f64; N] = values.try_into().ok()?;
+    values.iter().all(|v| v.is_finite()).then_some(values)
 }
 
 #[cfg(test)]

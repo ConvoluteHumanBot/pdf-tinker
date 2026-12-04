@@ -641,6 +641,129 @@ pub fn pdfua_tagged_form() -> Vec<u8> {
     append_update(&tagged_form(true), &[(1, catalog.to_vec()), (50, metadata)], 1)
 }
 
+/// [`tagged_form`] (classic) with its parent tree split over two indirect
+/// leaves under an indirect node (60: leaf 61 with keys 0 and 1, leaf 62
+/// with key 2) and an ID tree (63, one leaf 64) naming the two `/Form`
+/// elements `e1` (`name`, 11) and `e2` (`check`, 13). An appended revision.
+pub fn tagged_form_with_trees() -> Vec<u8> {
+    let objects = [
+        (
+            7,
+            "<< /Type /StructTreeRoot /K 8 0 R /ParentTree 60 0 R /ParentTreeNextKey 3 /IDTree 63 0 R >>",
+        ),
+        (
+            11,
+            "<< /Type /StructElem /S /Form /P 8 0 R /Pg 5 0 R /ID (e1) /K << /Type /OBJR /Obj 10 0 R /Pg 5 0 R >> >>",
+        ),
+        (
+            13,
+            "<< /Type /StructElem /S /Form /P 8 0 R /ID (e2) /K [<< /Type /OBJR /Obj 12 0 R >>] >>",
+        ),
+        (60, "<< /Kids [61 0 R 62 0 R] >>"),
+        (61, "<< /Limits [0 1] /Nums [0 [9 0 R] 1 11 0 R] >>"),
+        (62, "<< /Limits [2 2] /Nums [2 13 0 R] >>"),
+        (63, "<< /Kids [64 0 R] >>"),
+        (64, "<< /Limits [(e1) (e2)] /Names [(e1) 11 0 R (e2) 13 0 R] >>"),
+    ];
+    let objects: Vec<(u32, Vec<u8>)> = objects.iter().map(|(n, s)| (*n, s.as_bytes().to_vec())).collect();
+    append_update(&tagged_form(true), &objects, 1)
+}
+
+/// [`tagged_form`] (classic) whose `/StructTreeRoot` is a direct dictionary
+/// inside the catalog (an appended revision; object 7 is left unused). With
+/// `document_element` the root's only kid is the `/Document` element (8);
+/// otherwise its kids are the paragraph and the two `/Form` elements. The
+/// root's kids have no `/P` (a direct root cannot be referred to).
+pub fn tagged_form_direct_root(document_element: bool) -> Vec<u8> {
+    let kids = if document_element {
+        "8 0 R"
+    } else {
+        "[9 0 R 11 0 R 13 0 R]"
+    };
+    let catalog = format!(
+        "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> \
+         /StructTreeRoot << /Type /StructTreeRoot /K {kids} /ParentTree << /Nums [0 [9 0 R] 1 11 0 R 2 13 0 R] >> \
+         /ParentTreeNextKey 3 >> /AcroForm << /Fields [10 0 R 12 0 R 14 0 R] >> >>"
+    );
+    let mut objects = vec![(1, catalog)];
+    match document_element {
+        true => objects.push((
+            8,
+            "<< /Type /StructElem /S /Document /K [9 0 R 11 0 R 13 0 R] >>".to_owned(),
+        )),
+        false => objects.extend([
+            (9, "<< /Type /StructElem /S /P /Pg 5 0 R /K 0 >>".to_owned()),
+            (
+                11,
+                "<< /Type /StructElem /S /Form /Pg 5 0 R /K << /Type /OBJR /Obj 10 0 R /Pg 5 0 R >> >>".to_owned(),
+            ),
+            (
+                13,
+                "<< /Type /StructElem /S /Form /K [<< /Type /OBJR /Obj 12 0 R >>] >>".to_owned(),
+            ),
+        ]),
+    }
+    let objects: Vec<(u32, Vec<u8>)> = objects.into_iter().map(|(n, s)| (n, s.into_bytes())).collect();
+    append_update(&tagged_form(true), &objects, 1)
+}
+
+/// Whether the revision `appended` (as `*_appended` functions return it)
+/// writes object `n`.
+pub fn rewrites(appended: &[u8], n: u32) -> bool {
+    let head = format!("{n} 0 obj");
+    appended.starts_with(head.as_bytes()) || find_bytes(appended, format!("\n{head}").as_bytes()).is_some()
+}
+
+/// Every entry of a number tree (`/Nums` leaves under `/Kids`) or, with
+/// `leaf` = `Names`, a name tree, in tree order. Checks that each node but
+/// the root has `/Limits` matching its keys and no node is empty.
+pub fn tree_entries<'a>(
+    doc: &pdfrs::Document<'a>,
+    node: &pdfrs::Object<'a>,
+    leaf: &str,
+) -> Vec<(pdfrs::Object<'a>, pdfrs::Object<'a>)> {
+    fn walk<'a>(
+        doc: &pdfrs::Document<'a>,
+        node: &pdfrs::Object<'a>,
+        leaf: &str,
+        is_root: bool,
+        out: &mut Vec<(pdfrs::Object<'a>, pdfrs::Object<'a>)>,
+    ) {
+        use pdfrs::Object;
+        let dict = doc.resolve_dict(node).expect("tree node is a dictionary");
+        let start = out.len();
+        if let Some(entries) = dict.get(leaf) {
+            let Ok(Object::Array(items)) = doc.deref(entries) else {
+                panic!("leaf entries are an array")
+            };
+            assert_eq!(items.len() % 2, 0, "key/value pairs");
+            for pair in items.chunks(2) {
+                out.push((doc.deref(&pair[0]).unwrap(), pair[1].clone()));
+            }
+        }
+        if let Some(kids) = dict.get("Kids") {
+            let Ok(Object::Array(kids)) = doc.deref(kids) else {
+                panic!("/Kids is an array")
+            };
+            for kid in &kids {
+                walk(doc, kid, leaf, false, out);
+            }
+        }
+        if !is_root {
+            assert!(out.len() > start, "a node without entries");
+            let Some(Ok(Object::Array(limits))) = dict.get("Limits").map(|l| doc.deref(l)) else {
+                panic!("a node without /Limits")
+            };
+            let keys = &out[start..];
+            let (lo, hi) = (&keys[0].0, &keys[keys.len() - 1].0);
+            assert_eq!((&limits[0], &limits[1]), (lo, hi), "/Limits match the node's keys");
+        }
+    }
+    let mut out = Vec::new();
+    walk(doc, node, leaf, true, &mut out);
+    out
+}
+
 /// Single-page document with Helvetica as `/F1`.
 pub fn single_page(content: &str) -> Vec<u8> {
     text_document(&[content]).build()

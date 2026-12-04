@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::appearance::{self, Generated, Job, Shown};
+use super::appearance::{self, Generated, Job, Shown, normal_appearance, numbers};
 use super::fill::{drop_xfa, key, write_acroform};
 use super::read;
 use super::structure::{Marking, Role, Structure};
@@ -31,6 +31,8 @@ const MAX_FIELD_DEPTH: usize = 32;
 /// Annotation flags that keep a widget from being shown (ISO 32000-1
 /// Table 165): Hidden and NoView.
 const NOT_SHOWN: i64 = (1 << 1) | (1 << 5);
+/// The NoRotate annotation flag (ISO 32000-1 Table 165).
+const NO_ROTATE: i64 = 1 << 4;
 
 /// Options for [`flatten`], [`flatten_all_except`] and [`remove`].
 ///
@@ -107,11 +109,14 @@ impl FlattenOptions {
 /// `/PrintField` attributes of a non-interactive field (`/Role`, and
 /// `/Checked` for buttons). Drawings of widgets without a structure element
 /// are artifacts. A widget drawn as nothing leaves its element, and an
-/// element left empty leaves its parent, as with [`remove`]. The parent
-/// tree, when it changes, is rewritten as one flat node.
+/// element left empty leaves its parent, as with [`remove`], and its `/ID`
+/// leaves the ID tree. Only the parent-tree and ID-tree nodes whose
+/// entries change are rewritten. A structure tree root that is a direct
+/// object in the catalog becomes an indirect object when it changes.
 ///
-/// Not handled: widgets with the NoRotate flag on rotated pages (drawn as on
-/// an unrotated page).
+/// A widget with the NoRotate flag on a rotated page is drawn turned back by
+/// the page's rotation about the upper-left corner of its rectangle, so it
+/// stays upright on screen as viewers show it (ISO 32000-1 12.5.3).
 pub fn flatten(doc: &Document<'_>, names: &[&str], options: &FlattenOptions) -> Result<Vec<u8>> {
     run(doc, Selection::Only(names), true, options, false)
 }
@@ -283,9 +288,7 @@ fn update<'d, 'a>(
     for page in doc.pages() {
         pages.update_page(doc, &mut update, &page?)?;
     }
-    if let Some(structure) = pages.structure.take() {
-        structure.write(&mut update);
-    }
+    let structure = pages.structure.take();
 
     // The field tree without the fields, and the calculation order.
     if let Some(form) = form.as_mut() {
@@ -304,6 +307,10 @@ fn update<'d, 'a>(
     }
     if let (true, Some(form)) = (form_changed, form) {
         write_acroform(doc, &mut update, &catalog, acroform_obj, form)?;
+    }
+    // Last: a direct structure root rewrites the catalog as left above.
+    if let Some(structure) = structure {
+        structure.write(&mut update);
     }
     Ok(Some(update))
 }
@@ -542,40 +549,6 @@ fn shown_now<'a>(doc: &Document<'a>, field: &Field<'a>, field_type: FieldType, f
     }
 }
 
-/// The widget's normal appearance stream (`/AP /N`, or the state `/AS`
-/// selects among several) and its object.
-fn normal_appearance<'a>(doc: &Document<'a>, widget: &Dict<'a>) -> Option<(ObjId, Stream<'a>)> {
-    let ap = doc.resolve_dict(widget.get("AP")?).ok()?;
-    // A stream is always indirect; several states are a dictionary of them.
-    let states = match ap.get("N")? {
-        Object::Reference(id) => match doc.resolve(*id).ok()? {
-            Object::Stream(stream) => return Some((*id, stream)),
-            Object::Dictionary(states) => states,
-            _ => return None,
-        },
-        Object::Dictionary(states) => states.clone(),
-        _ => return None,
-    };
-    let state = doc.deref(widget.get("AS")?).ok()?;
-    let state = state.as_name()?;
-    let (_, value) = states.iter().find(|(k, _)| k.as_bytes() == state)?;
-    let id = value.as_reference()?;
-    match doc.resolve(id).ok()? {
-        Object::Stream(stream) => Some((id, stream)),
-        _ => None,
-    }
-}
-
-/// Numbers of an array entry of `dict`, if it has exactly `N` finite ones.
-fn numbers<'a, const N: usize>(doc: &Document<'a>, dict: &Dict<'a>, k: &str) -> Option<[f64; N]> {
-    let Ok(Object::Array(items)) = doc.deref(dict.get(k)?) else {
-        return None;
-    };
-    let values: Vec<f64> = items.iter().filter_map(|v| doc.deref(v).ok()?.as_f64()).collect();
-    let values: [f64; N] = values.try_into().ok()?;
-    values.iter().all(|v| v.is_finite()).then_some(values)
-}
-
 /// The matrix that draws an appearance (its `/BBox` transformed by its
 /// `/Matrix`) fitted to the widget's rectangle (ISO 32000-1 12.5.5), in
 /// page space. `None` for an empty box or rectangle.
@@ -597,6 +570,30 @@ fn placement<'a>(doc: &Document<'a>, appearance: &Dict<'a>, rect: Rect) -> Optio
     let sy = rect.height() / box_.height();
     let m = [sx, 0.0, 0.0, sy, rect.x0 - sx * box_.x0, rect.y0 - sy * box_.y0];
     m.iter().all(|v| v.is_finite()).then_some(m)
+}
+
+/// The placement `m` of a NoRotate widget on a page displayed turned by
+/// `rotation` degrees clockwise: turned back (counterclockwise) by as much
+/// about the upper-left corner of its rectangle, which stays where it is
+/// (ISO 32000-1 12.5.3), so the appearance is upright on screen.
+fn no_rotate(m: [f64; 6], rect: Rect, rotation: i32) -> [f64; 6] {
+    let (cos, sin) = match rotation {
+        90 => (0.0, 1.0),
+        180 => (-1.0, 0.0),
+        270 => (0.0, -1.0),
+        _ => return m,
+    };
+    let [a, b, c, d, e, f] = m;
+    let (px, py) = (rect.x0, rect.y1);
+    let (ex, fy) = (e - px, f - py);
+    [
+        a * cos - b * sin,
+        a * sin + b * cos,
+        c * cos - d * sin,
+        c * sin + d * cos,
+        ex * cos - fy * sin + px,
+        ex * sin + fy * cos + py,
+    ]
 }
 
 /// A number for a content stream: at most six decimals, no trailing zeros.
@@ -703,7 +700,7 @@ impl<'a> Pages<'_, 'a> {
             let Ok(widget) = doc.resolve_dict(&Object::Reference(id)) else {
                 continue;
             };
-            let Some((stream, m)) = self.appearance(doc, update, id, &widget) else {
+            let Some((stream, m)) = self.appearance(doc, update, id, &widget, page.rotation()) else {
                 // Nothing to draw: for the structure, as if removed.
                 self.unstructure(doc, id);
                 continue;
@@ -760,12 +757,14 @@ impl<'a> Pages<'_, 'a> {
 
     /// The form XObject to draw for a shown widget and the matrix placing
     /// it; `None` for a hidden widget or one without a usable appearance.
+    /// `rotation` is the page's (see [`no_rotate`]).
     fn appearance(
         &mut self,
         doc: &Document<'a>,
         update: &mut IncrementalUpdate<'_, 'a>,
         id: ObjId,
         widget: &Dict<'a>,
+        rotation: i32,
     ) -> Option<(ObjId, [f64; 6])> {
         let flags = widget.get("F").and_then(|f| doc.deref(f).ok()?.as_i64()).unwrap_or(0);
         let rect = read::rect(doc, widget).filter(|_| flags & NOT_SHOWN == 0)?;
@@ -777,7 +776,11 @@ impl<'a> Pages<'_, 'a> {
                 (self.form_xobject(update, stream, &s), s.dict)
             }
         };
-        Some((stream, placement(doc, &appearance, rect)?))
+        let m = placement(doc, &appearance, rect)?;
+        match flags & NO_ROTATE != 0 {
+            true => Some((stream, no_rotate(m, rect, rotation))),
+            false => Some((stream, m)),
+        }
     }
 
     /// The widget leaves the structure tree (removed, or drawn as nothing).

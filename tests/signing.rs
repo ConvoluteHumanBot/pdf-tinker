@@ -1366,20 +1366,16 @@ fn truetype_fonts_from_files() {
 }
 
 /// The `/Form` structure element of a widget, through its `/StructParent`
-/// and the parent tree (flat `/Nums`, as pdfrs writes it).
+/// and the parent tree.
 fn form_element<'a>(doc: &Document<'a>, widget: &pdfrs::Dict<'a>) -> pdfrs::Dict<'a> {
     let key = widget.get_i64("StructParent").expect("widget has /StructParent");
     let root = doc
         .resolve_dict(doc.catalog().unwrap().get("StructTreeRoot").unwrap())
         .unwrap();
-    let tree = doc.resolve_dict(root.get("ParentTree").unwrap()).unwrap();
-    let Ok(Object::Array(nums)) = doc.deref(tree.get("Nums").unwrap()) else {
-        panic!("flat parent tree")
-    };
-    let at = nums
-        .chunks_exact(2)
-        .find(|p| p[0].as_i64() == Some(key))
-        .map(|p| p[1].clone())
+    let at = common::tree_entries(doc, root.get("ParentTree").unwrap(), "Nums")
+        .into_iter()
+        .find(|(k, _)| k.as_i64() == Some(key))
+        .map(|(_, v)| v)
         .expect("parent tree maps the key");
     let element = doc.resolve_dict(&at).unwrap();
     assert_eq!(element.get_name("S"), Some(&b"Form"[..]));
@@ -1395,6 +1391,31 @@ fn new_widgets<'a>(doc: &Document<'a>) -> Vec<pdfrs::Dict<'a>> {
         panic!()
     };
     annots[3..].iter().map(|a| doc.resolve_dict(a).unwrap()).collect()
+}
+
+#[test]
+fn visible_signatures_in_documents_with_a_direct_structure_root() {
+    // The root becomes an object of its own; the catalog, also rewritten
+    // for the field (its AcroForm is direct), keeps both changes.
+    let pdf = tagged_form_direct_root(true);
+    let visible = options()
+        .with_rect(Rect::new(300.0, 100.0, 450.0, 140.0))
+        .with_tooltip("Approval");
+    let signed = sign_pdf(&pdf, &visible);
+    let doc = Document::parse(&signed).unwrap();
+    let catalog = doc.catalog().unwrap();
+    assert!(matches!(catalog.get("StructTreeRoot"), Some(Object::Reference(_))));
+    let fields = doc.resolve_dict(catalog.get("AcroForm").unwrap()).unwrap();
+    let Ok(Object::Array(fields)) = doc.deref(fields.get("Fields").unwrap()) else {
+        panic!("fields")
+    };
+    assert_eq!(fields.len(), 4, "the three fields and the signature");
+    let element = form_element(&doc, &new_widgets(&doc)[0]);
+    assert_eq!(
+        element.get("P").and_then(Object::as_reference),
+        Some(pdfrs::ObjId::new(8, 0))
+    );
+    assert_eq!(doc.signatures().unwrap().len(), 1);
 }
 
 #[test]
