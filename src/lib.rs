@@ -39,10 +39,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "append")]
+pub mod append;
 pub mod content;
 // AcroForm reading and appearance streams, shared by signing and form
-// filling.
-#[cfg(any(feature = "sign", feature = "form"))]
+// filling. Appending reads the AcroForm only for DocMDP.
+#[cfg(any(feature = "sign", feature = "form", feature = "append"))]
+#[cfg_attr(not(any(feature = "sign", feature = "form")), allow(dead_code))]
 mod acroform;
 #[cfg(any(feature = "sign", feature = "form"))]
 mod appearance;

@@ -128,6 +128,30 @@ fn exercise(data: &[u8]) {
                 }
             }
         }
+        #[cfg(feature = "append")]
+        {
+            // Appending reads the root of the page tree and the signature
+            // fields; a result must always parse again, without repair, with
+            // the new page last.
+            use pdfrs::append::{Annotations, AppendOptions, Source};
+            let sources = [Source::blank(100.0, 200.0)];
+            if let Ok(updated) = pdfrs::append::append(&doc, &sources, &AppendOptions::default()) {
+                let reread = Document::parse(&updated).expect("appended output parses");
+                assert!(!reread.is_repaired(), "appended output needs no repair");
+                let _ = reread.page_count();
+            }
+            // The damaged document as a source too (appended to itself):
+            // the copy walks its pages, resources, annotations, fields,
+            // destinations and layers.
+            for mode in [Annotations::Keep, Annotations::Flatten, Annotations::Remove] {
+                let options = AppendOptions::default().with_annotations(mode);
+                if let Ok(updated) = pdfrs::append::append(&doc, &[Source::document(&doc)], &options) {
+                    let reread = Document::parse(&updated).expect("appended output parses");
+                    assert!(!reread.is_repaired(), "appended output needs no repair");
+                    let _ = reread.extract_text();
+                }
+            }
+        }
         #[cfg(feature = "pades")]
         {
             // Verification must cope with any (corrupted) signature value.
@@ -195,6 +219,47 @@ fn seeds() -> Vec<Vec<u8>> {
         false,
     );
 
+    // Annotations for appending: links (explicit and named destinations),
+    // a note with its popup, a stamp with an appearance, and a layer.
+    let mut annotated = PdfBuilder::new();
+    annotated.set(
+        1,
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Dests << /Names [(two) [6 0 R /Fit]] >> >> \
+         /Dests << /one [5 0 R /Fit] >> /OCProperties << /OCGs [12 0 R] /D << /OFF [12 0 R] >> >> >>",
+    );
+    annotated.set(2, "<< /Type /Pages /Kids [5 0 R 6 0 R] /Count 2 /Rotate 90 >>");
+    annotated.set(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    annotated.set_stream(4, "", b"/OC /L BDC BT /F1 12 Tf 72 720 Td (Layered) Tj ET EMC");
+    let page = |annots: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R \
+             /Resources << /Font << /F1 3 0 R >> /Properties << /L 12 0 R >> >> /Annots [{annots}] >>"
+        )
+    };
+    annotated.set(5, &page("7 0 R 8 0 R 9 0 R 10 0 R"));
+    annotated.set(6, &page("11 0 R"));
+    annotated.set(
+        7,
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A << /S /GoTo /D (two) >> >>",
+    );
+    annotated.set(8, "<< /Type /Annot /Subtype /Text /Rect [9 9 20 20] /Popup 9 0 R >>");
+    annotated.set(
+        9,
+        "<< /Type /Annot /Subtype /Popup /Rect [20 20 90 90] /Parent 8 0 R >>",
+    );
+    annotated.set(
+        10,
+        "<< /Type /Annot /Subtype /Stamp /Rect [10 100 110 120] /F 20 /OC 12 0 R /AP << /N 13 0 R >> >>",
+    );
+    annotated.set(11, "<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest /one >>");
+    annotated.set(12, "<< /Type /OCG /Name (Layer) >>");
+    annotated.set_stream(
+        13,
+        "/Subtype /Form /BBox [0 0 100 20] /Matrix [0 1 -1 0 20 0] /Resources << /Font << /F1 3 0 R >> >>",
+        b"BT /F1 9 Tf 2 5 Td (Stamp) Tj ET",
+    );
+    annotated.root(1);
+
     vec![
         builder.build(),
         builder.build_compressed(),
@@ -203,6 +268,7 @@ fn seeds() -> Vec<Vec<u8>> {
         form,
         sample_form(false),
         tagged_form(true),
+        annotated.build(),
         // Last: `embedded_program_seed_extracts_text` checks it.
         embedded.build(),
     ]

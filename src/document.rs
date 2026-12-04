@@ -45,7 +45,7 @@ impl ParseOptions {
 /// Maximum length of a reference chain (`1 0 R` -> `2 0 R` -> ...).
 const MAX_REFERENCE_CHAIN: usize = 32;
 /// Maximum number of pages collected (protects against hostile page trees).
-const MAX_PAGES: usize = 1_000_000;
+pub(crate) const MAX_PAGES: usize = 1_000_000;
 
 /// A parsed PDF document borrowing its bytes.
 ///
